@@ -81,7 +81,7 @@ $lines = Get-ChildItem -LiteralPath $dist -Recurse -File | ForEach-Object {
     "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower(), $rel
 }
 $lines | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ASCII
-$zip = Join-Path $projectRoot 'dist\ScreenTrans-0.1.0-win-x64.zip'
+$zip = Join-Path $projectRoot 'dist\ScreenTrans-0.1.0-p1-win-x64.zip'
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Compress-Archive -Path $dist -DestinationPath $zip -CompressionLevel Optimal
 Write-Host "[打包] $dist"

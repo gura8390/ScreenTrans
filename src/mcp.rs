@@ -14,12 +14,14 @@ use crate::shared::{AppCommand, Notify, Shared};
 
 pub struct McpHandle {
     shutdown: Arc<AtomicBool>,
+    server: Arc<Server>,
     join: Option<JoinHandle<()>>,
 }
 
 impl McpHandle {
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.server.unblock();
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -38,10 +40,11 @@ pub fn spawn_mcp(
     notify: Notify,
 ) -> Result<(McpHandle, String), String> {
     let addr = format!("127.0.0.1:{port}");
-    let server = Server::http(&addr).map_err(|e| format!("MCP 端口 {port} 监听失败：{e}"))?;
+    let server = Arc::new(Server::http(&addr).map_err(|e| format!("MCP 端口 {port} 监听失败：{e}"))?);
     let url = format!("http://127.0.0.1:{port}/mcp");
     let shutdown = Arc::new(AtomicBool::new(false));
     let sd = shutdown.clone();
+    let srv = server.clone();
     let join = std::thread::Builder::new()
         .name("mcp".into())
         .spawn(move || {
@@ -49,10 +52,20 @@ pub fn spawn_mcp(
                 if sd.load(Ordering::SeqCst) {
                     break;
                 }
-                match server.recv_timeout(Duration::from_millis(150)) {
-                    Ok(Some(req)) => handle_request(req, &shared, &notify),
-                    Ok(None) => {}
-                    Err(_) => break,
+                // 阻塞式接收：无请求时线程完全休眠（空闲零唤醒）
+                match srv.recv() {
+                    Ok(req) => {
+                        if sd.load(Ordering::SeqCst) {
+                            let _ = req.respond(Response::empty(503));
+                            break;
+                        }
+                        handle_request(req, &shared, &notify);
+                    }
+                    Err(_) => {
+                        if sd.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
                 }
             }
         })
@@ -60,6 +73,7 @@ pub fn spawn_mcp(
     Ok((
         McpHandle {
             shutdown,
+            server,
             join: Some(join),
         },
         url,
@@ -181,6 +195,7 @@ fn call_tool(
         let tr = rrx
             .recv_timeout(Duration::from_secs(75))
             .map_err(|_| "翻译超时".to_string())??;
+        shared.touch_activity();
         return Ok(json!({"model": MODEL_ID, "translation": tr}));
     }
     // 其余工具交给 UI 线程执行，保证与界面状态同步

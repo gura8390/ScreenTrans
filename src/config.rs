@@ -21,6 +21,8 @@ pub struct Config {
     pub ctx_size: u32,
     pub max_tokens: u32,
     pub use_history: bool,
+    /// 模型就绪但无翻译活动超过该秒数则自动关闭模型（0 = 关闭该功能）
+    pub idle_unload_secs: u32,
     // 识别
     pub ocr_url: String,
     pub ocr_language: String,
@@ -53,9 +55,10 @@ impl Default for Config {
             autostart: false,
             start_minimized: false,
             model: "zhiyi-0.5b".into(),
-            ctx_size: 2048,
+            ctx_size: 1024,
             max_tokens: 128,
             use_history: true,
+            idle_unload_secs: 60,
             ocr_url: "http://127.0.0.1:1225".into(),
             ocr_language: "japan".into(),
             ocr_cls: false,
@@ -136,9 +139,12 @@ impl Config {
             self.model = "zhiyi-0.5b".into();
         }
         if !matches!(self.ctx_size, 1024 | 2048 | 4096) {
-            self.ctx_size = 2048;
+            self.ctx_size = 1024;
         }
         self.max_tokens = self.max_tokens.clamp(32, 256);
+        if self.idle_unload_secs > 3600 {
+            self.idle_unload_secs = 3600;
+        }
         if !self.ocr_url.starts_with("http://") {
             self.ocr_url = "http://127.0.0.1:1225".into();
         }
@@ -215,6 +221,9 @@ impl Config {
         }
         if !(32..=256).contains(&self.max_tokens) {
             return Err("max_tokens 必须在 32–256 之间".into());
+        }
+        if self.idle_unload_secs > 3600 {
+            return Err("idle_unload_secs 必须在 0–3600 之间".into());
         }
         if !self.ocr_url.starts_with("http://") {
             return Err("ocr_url 必须以 http:// 开头（本机 OCR 的本地 HTTP 服务）".into());

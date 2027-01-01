@@ -410,74 +410,36 @@ pub fn resolve_palette(theme: ThemeMode, accent: AccentPreset) -> Palette {
 }
 
 pub fn setup_fonts(ctx: &egui::Context, choice: FontChoice) {
+    // 内存优化：不保留 egui 默认字体，也不读取当前未选用的系统字体。
+    // 只加载当前家族需要的字体（kaiti 13.8 MB 静态嵌入；yahei 仅在选用时读取 msyh.ttc）。
     let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.clear();
+    fonts.families.clear();
 
-    // 静态嵌入方正公文楷体（符合 egui-ui.md）
-    fonts.font_data.insert(
-        "fzgwkai".to_owned(),
+    let kai = || {
         Arc::new(egui::FontData::from_static(include_bytes!(
             "../../assets/fonts/FZGWKaiS.ttf"
-        ))),
-    );
-
-    // 可选加载系统原生微软雅黑 UI 与 Consolas，便于在界面内实时对比效果
-    let has_yahei = std::fs::read(r"C:\Windows\Fonts\msyh.ttc")
-        .ok()
-        .map(|bytes| {
-            fonts
-                .font_data
-                .insert("msyh".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-        })
-        .is_some();
-
-    let has_mono = std::fs::read(r"C:\Windows\Fonts\consola.ttf")
-        .ok()
-        .map(|bytes| {
-            fonts.font_data.insert(
-                "consola".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-        })
-        .is_some();
-
-    {
-        let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
-        match choice {
-            FontChoice::FzGwKai => {
-                prop.insert(0, "fzgwkai".to_owned());
-                if has_yahei {
-                    prop.insert(1, "msyh".to_owned());
-                }
-            }
-            FontChoice::MicrosoftYaHei => {
-                if has_yahei {
-                    prop.insert(0, "msyh".to_owned());
-                } else {
-                    prop.insert(0, "fzgwkai".to_owned());
-                }
-            }
-        }
-    }
-    {
-        let mono = fonts.families.entry(egui::FontFamily::Monospace).or_default();
-        match choice {
-            FontChoice::FzGwKai => {
-                mono.insert(0, "fzgwkai".to_owned());
-                if has_mono {
-                    mono.insert(1, "consola".to_owned());
-                }
-            }
-            FontChoice::MicrosoftYaHei => {
-                if has_mono {
-                    mono.insert(0, "consola".to_owned());
-                }
-                if has_yahei {
-                    mono.insert(usize::from(has_mono), "msyh".to_owned());
-                }
-            }
-        }
-    }
-
+        )))
+    };
+    let (primary_name, primary_data) = match choice {
+        FontChoice::FzGwKai => ("fzgwkai".to_owned(), kai()),
+        FontChoice::MicrosoftYaHei => match std::fs::read(r"C:\Windows\Fonts\msyh.ttc") {
+            Ok(bytes) => ("msyh".to_owned(), Arc::new(egui::FontData::from_owned(bytes))),
+            Err(_) => ("fzgwkai".to_owned(), kai()),
+        },
+    };
+    fonts.font_data.insert(primary_name.clone(), primary_data);
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push(primary_name.clone());
+    // 等宽族复用同一字体（界面没有代码等宽排版需求，避免额外载入 Consolas）
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push(primary_name);
     ctx.set_fonts(fonts);
 }
 

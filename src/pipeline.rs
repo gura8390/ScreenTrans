@@ -98,45 +98,56 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
     let mut prev_tail = String::new();
 
     loop {
-        let wait = if running {
+        let received: Option<PipeMsg> = if running {
             let now = Instant::now();
-            if next_tick > now {
+            let wait = if next_tick > now {
                 next_tick - now
             } else {
                 Duration::from_millis(0)
+            };
+            match rx.recv_timeout(wait) {
+                Ok(m) => Some(m),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         } else {
-            Duration::from_millis(300)
-        };
-        match rx.recv_timeout(wait) {
-            Ok(PipeMsg::Start { region: r, cfg: c }) => {
-                running = true;
-                region = Some(r);
-                cfg = c;
-                prev_small.clear();
-                dirty = true;
-                last_change = Instant::now();
-                next_tick = Instant::now();
-                cache.clear();
-                cache_order.clear();
-                last_keys.clear();
-                prev_tail.clear();
-                shared.set_status(|s| {
-                    s.pipeline = "running".into();
-                    s.pipeline_error.clear();
-                });
+            // 空闲态：阻塞等待指令，不做任何定时唤醒（空闲 CPU 归零）
+            match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
             }
-            Ok(PipeMsg::Stop) => {
-                if running {
-                    stop_running(&shared, &mut running, &mut prev_small, &mut last_keys, &mut prev_tail);
+        };
+        if let Some(msg) = received {
+            match msg {
+                PipeMsg::Start { region: r, cfg: c } => {
+                    running = true;
+                    region = Some(r);
+                    cfg = c;
+                    prev_small.clear();
+                    dirty = true;
+                    last_change = Instant::now();
+                    next_tick = Instant::now();
+                    cache.clear();
+                    cache_order.clear();
+                    last_keys.clear();
+                    prev_tail.clear();
+                    shared.set_status(|s| {
+                        s.pipeline = "running".into();
+                        s.pipeline_error.clear();
+                    });
+                }
+                PipeMsg::Stop => {
+                    if running {
+                        stop_running(&shared, &mut running, &mut prev_small, &mut last_keys, &mut prev_tail);
+                        cache.clear();
+                        cache_order.clear();
+                    }
+                }
+                PipeMsg::Shutdown => {
+                    let _ = send_overlay(&shared, OverlayMsg::Hide);
+                    break;
                 }
             }
-            Ok(PipeMsg::Shutdown) => {
-                let _ = send_overlay(&shared, OverlayMsg::Hide);
-                break;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if !running {
             continue;
@@ -147,6 +158,7 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
         }
         next_tick = now + Duration::from_millis(cfg.poll_ms as u64);
         let Some(reg) = region else { continue };
+        shared.touch_activity();
         let frame = match capture_frame(&test_capture, &reg) {
             Ok(f) => f,
             Err(e) => {
@@ -402,6 +414,8 @@ fn stop_running(
         s.pipeline = "idle".into();
         s.pipeline_error.clear();
     });
+    // 空闲态：释放已清空缓存占用的工作集页面
+    crate::winutil::trim_current_process();
 }
 
 // ---------------------------------------------------------------------------

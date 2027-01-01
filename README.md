@@ -4,7 +4,7 @@
 
 **覆盖层只做屏幕像素覆盖：不修改、不注入、不保存、不写回任何原程序/游戏的内容。**
 
-- 版本：0.1.0
+- 版本：0.1.0-p1（性能优化：内存占用与空闲 CPU）
 - 平台：Windows 10 2004+ / Windows 11 x64（PerMonitorV2 DPI）
 - 技术栈：Rust 1.95 + eframe/egui 0.33.3（Glow + AccessKit）+ windows-sys 0.61
 - 仓库：https://github.com/gura8390/ScreenTrans
@@ -15,7 +15,7 @@
 | --- | --- |
 | 选择区域 | 全屏遮罩（35% 黑）内按住鼠标左键拖动框选，2px 澄明蓝边框 + 尺寸标签；`Esc` 或右键取消；坐标为物理像素 |
 | 本地 OCR | **只探测并调用** `http://127.0.0.1:1225` 上已运行的本机 OCR HTTP 服务（`/api/ocr/get_options`、`/api/ocr`，`ocr.language=japan`、`tbpu.parser=none`、`data.format=dict`）。**任何情况下都不启动、不结束 OCR 进程；未检测到就报错提示用户手动启动** |
-| 本地翻译 | 自带 `llama-server.exe`（`runtime/llama-vulkan` 优先，`runtime/llama-cpu` 回退）+ `zhiyi-mt-v5-1226-Q4_K_M.gguf`（322 MB，470M 参数，SHA-256 `33aa67c7abf3b9edf1e61383921c9e39bc7b1653de999ce1a47beda275c9e309`）；模型卡原始 prompt，greedy，`stop=<\|im_end\|>` |
+| 本地翻译 | 自带 `llama-server.exe`（`runtime/llama-vulkan` 优先，`runtime/llama-cpu` 回退）+ `zhiyi-mt-v5-1226-Q4_K_M.gguf`（322 MB，470M 参数，SHA-256 `33aa67c7abf3b9edf1e61383921c9e39bc7b1653de999ce1a47beda275c9e309`）；模型卡原始 prompt，greedy，`stop=<\|im_end\|>`；启动参数 `-c <ctx> -ngl 99 --no-webui -np 1 -ctk q8_0 -ctv q8_0 -fa on --sleep-idle-seconds 30`（空闲 30 s 休眠释放模型缓冲区，下一次请求自动唤醒） |
 | 实时流水线 | 每 250 ms 截取选区 → 96 像素宽灰度缩略图「变化格子占比」检测（灰度差 >12 的格子占比 ≥ 阈值，默认 1.0%）→ 画面稳定 350 ms（等逐字显示结束）→ OCR → 段落合并 → 逐段翻译（LRU 2048 缓存，上一段日文作 `Context`）→ 覆盖层重绘 |
 | 段落合并 | 同一文本框的多行按「行距 ≤ 1.2×行高 + 水平重叠 ≥ 40% + 左缘对齐 + 宽度相近（0.3×–1.6×）」合并成一段整段翻译；角色名/独立文本框单独成段 |
 | 覆盖层 | `WS_EX_LAYERED｜WS_EX_TRANSPARENT｜WS_EX_TOPMOST｜WS_EX_TOOLWINDOW｜WS_EX_NOACTIVATE`；`UpdateLayeredWindow` 逐像素 alpha；`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 不进入截图；每段按原文框铺底（自动取框内中位色 / 白 / 深灰 / 黑）并排版中文（按行高自适应字号，最小 10 px，自动换行，垂直居中） |
@@ -44,6 +44,28 @@
 - 「开始翻译」会先探测 OCR 服务；不在线则不进入翻译，并在状态横幅给出中文原因与手动启动示例。
 - 翻译中 OCR 掉线：覆盖层保留最后一帧，横幅提示并按「稳定等待」节奏自动重试；OCR 恢复后自动继续。
 - 「关闭模型」结束 `llama-server` 子进程；退出应用时同样会结束它（超时 2.5 s 按 PID 强制结束，保证无残留）。
+- 停止翻译后：程序与 `llama-server` 的工作集被立即收缩；`llama-server` 空闲 30 s 后自行休眠（释放模型缓冲区，约 WS 500→125 MB）；模型就绪且无翻译活动满 60 s 后自动关闭模型进程（横幅提示「空闲 60 秒，模型已自动关闭…」），只剩主程序（空闲 CPU 0.000%）。下次翻译前再点「启动模型」即可（空闲自动关闭时长可在「设置 → 模型」调整，0 = 关闭）。
+
+## 2.1 性能特性（0.1.0-p1 优化结果）
+
+测量环境：release 构建、Windows 11、RTX 5060 Laptop（Vulkan）、960×220 选区；后台静默运行（窗口隐藏或移到屏幕外），数据为 `GetProcessMemoryInfo` / CIM `Win32_PerfFormattedData_PerfProc_Process` / `GetProcessTimes` 实测。
+
+| 状态 | 主程序 WS | 主程序提交 | llama-server WS / 提交 | 空闲 CPU（主程序） |
+| --- | --- | --- | --- | --- |
+| 0.1.0 基线：启动（隐藏） | 124.7 MB | 136.7 MB | — | 0.000% |
+| 0.1.0 基线：模型就绪 | 129.3 MB | 139.4 MB | 499.5 MB / 728.7 MB（空闲 CPU 0–1.6% 抖动） | 0.156% |
+| 0.1.0-p1：启动（隐藏，已收缩） | 41.3 MB | 103.2 MB | — | 0.000% |
+| 0.1.0-p1：隐藏到托盘后 | 7.4 MB | 101–103 MB | — | 0.000% |
+| 0.1.0-p1：模型就绪（刚加载） | 42.9 MB | 102.1 MB | 499.8 MB / 614.3 MB（peak WS 507，专用工作集 154.6 MB） | 0.000% |
+| 0.1.0-p1：模型空闲 30 s 后休眠 | — | — | 125.3 MB / 131.1 MB（唤醒约 0.5–0.9 s） | — |
+| 0.1.0-p1：空闲 60 s 自动关闭模型后 | 10.7 MB | 102.8 MB | 无进程 | 0.000%（12 s 内 0 s） |
+| 0.1.0-p1：翻译中（测试夹具静态画面轮询） | 14.3 MB | 103.0 MB | 使用中 | 0.469%（测试夹具每 250 ms 解码 PNG 的开销；真实 BitBlt 截图更低） |
+| 0.1.0-p1：停止翻译后 | 6.7 MB | 103.6 MB | 已收缩 | 0.0000% |
+
+说明：
+- 主程序剩余提交内存（约 103 MB）中大头是 NVIDIA OpenGL 驱动（`nvgpucomp64.dll` 110 MB / `nvoglv64.dll` 40.9 MB 映像的私有页）与 egui/字体堆；这部分由渲染后端与驱动决定。
+- 已实测后放弃的方案：`-lm none/dio`（WS 320 MB 但专用工作集 154.6→276.5 MB、提交 614→736 MB，更差）；纯 CPU 后端或 `-ngl 0`（WS 694–708 MB、延迟 0.11–0.18 s，更差）；`--no-mmap` 在当前 llama.cpp 版本为非法参数；`--poll 0` 不能消除休眠态 llama-server 的偶发 tick；`-np 1 --no-warmup` 反而使 WS 涨到 559–648 MB 且首请求 2.0 s。
+- 空闲 CPU 的保证：停止翻译/隐藏窗口后主程序线程全部阻塞等待（管道、MCP、覆盖层、模型线程均无周期唤醒），工作集被收缩；60 s 后连 llama-server 也关闭。完整轮次与数据见 [docs/验收记录.md](docs/验收记录.md)。
 
 ## 3. 运行前提
 
@@ -128,13 +150,14 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Release -Package -Test
 | `density` | `standard` | standard / compact |
 | `ui_scale` | `1.0` | 0.5–1.75 |
 | `sidebar` | `full` | full / compact（启动时侧栏；窗口宽 <980 pt 自动折叠 84 pt） |
-| `close_to_tray` | `true` | 关闭主窗口时隐藏到托盘 |
+| `close_to_tray` | `true` | 关闭主窗口时隐藏到托盘（隐藏后收缩工作集） |
 | `autostart` | `false` | 登录时启动（启动文件夹快捷方式） |
 | `start_minimized` | `false` | 启动时最小化到托盘 |
 | `model` | `zhiyi-0.5b` | 当前仅内置该模型 |
-| `ctx_size` | `2048` | 1024 / 2048 / 4096（加载时生效） |
+| `ctx_size` | `1024` | 1024 / 2048 / 4096（加载时生效；1024 已覆盖 system+Context+单段+128 token 译文） |
 | `max_tokens` | `128` | 32–256 |
 | `use_history` | `true` | 上一段日文（末 80 字符）作为 `Context` |
+| `idle_unload_secs` | `60` | 模型就绪且停止翻译后无活动超过该秒数 → 自动关闭模型进程，只剩主程序（0 = 关闭该功能） |
 | `ocr_url` | `http://127.0.0.1:1225` | 本机 OCR 本地 HTTP 地址（必须 `http://` 开头） |
 | `ocr_language` | `japan` | japan / chinese / chinese_cht / en / korean / cyrillic / v6_tiny |
 | `ocr_cls` | `false` | 方向纠正 |
@@ -167,6 +190,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Release -Package -Test
 - 0.5B 模型对长句、多句并列偶尔丢句或人名音译不准（模型能力所限）。
 - 受「全程后台测试」约束，可见窗口的人工交互（鼠标拖选、按钮点击、设置弹窗、托盘菜单弹出、界面截图）未做前台实测；按钮/托盘动作与 MCP 工具走同一处理函数，窗口显示/隐藏、关窗到托盘、托盘唤回、单实例已通过 Win32 消息与屏幕外位置实测。
 - 选区遮罩、设置弹窗、关于弹窗等可见界面未采集截图。
+- `llama-server` 在 30 s 休眠窗口内仍可能有 0–1.5% 单 tick 抖动（其自身运行时定时器）；60 s 空闲自动关闭模型后该进程退出，系统回到 0% 空闲 CPU。若需要秒级恢复翻译而不愿重新加载模型，可把 `idle_unload_secs` 调大或设为 0（0.5–1.5% 抖动会存在）。
 
 ## 9. 许可与致谢
 

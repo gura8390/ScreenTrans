@@ -93,6 +93,8 @@ pub struct ScreenTransApp {
     overlay_thread: Option<std::thread::JoinHandle<()>>,
     shutdown_done: bool,
     force_hide_first_frame: bool,
+    pending_trim: bool,
+    idle_unloading: bool,
     _mutex_keepalive: usize,
 }
 
@@ -208,6 +210,8 @@ impl ScreenTransApp {
             overlay_thread: Some(overlay_thread),
             shutdown_done: false,
             force_hide_first_frame: startup_minimized,
+            pending_trim: startup_minimized,
+            idle_unloading: false,
             _mutex_keepalive: 0,
         };
         // 自启动开关以系统真实状态为准
@@ -284,12 +288,15 @@ impl ScreenTransApp {
         }
         let tx = self.shared.model_tx.lock().unwrap().clone();
         if let Some(tx) = tx {
+            self.shared.touch_activity();
+            self.idle_unloading = false;
             let _ = tx.send(ModelMsg::Start {
                 cfg: self.cfg.clone(),
             });
             self.shared.set_status(|s| {
                 s.model_phase = "starting".into();
                 s.model_error.clear();
+                s.model_notice.clear();
                 s.pipeline_error.clear();
             });
         }
@@ -298,8 +305,11 @@ impl ScreenTransApp {
     fn do_stop_model(&mut self) {
         let tx = self.shared.model_tx.lock().unwrap().clone();
         if let Some(tx) = tx {
+            self.idle_unloading = false;
+            self.shared.touch_activity();
             let _ = tx.send(ModelMsg::Stop);
         }
+        self.shared.set_status(|s| s.model_notice.clear());
     }
 
     fn do_start_translation(&mut self) {
@@ -322,6 +332,8 @@ impl ScreenTransApp {
             Ok(_) => {
                 let tx = self.shared.pipe_tx.lock().unwrap().clone();
                 if let Some(tx) = tx {
+                    self.shared.touch_activity();
+                    self.idle_unloading = false;
                     let _ = tx.send(PipeMsg::Start {
                         region,
                         cfg: self.cfg.clone(),
@@ -347,6 +359,12 @@ impl ScreenTransApp {
         let tx = self.shared.pipe_tx.lock().unwrap().clone();
         if let Some(tx) = tx {
             let _ = tx.send(PipeMsg::Stop);
+        }
+        // 停止后收缩程序与 llama-server 的工作集（模型不卸载）
+        self.pending_trim = true;
+        let mtx = self.shared.model_tx.lock().unwrap().clone();
+        if let Some(mtx) = mtx {
+            let _ = mtx.send(ModelMsg::Trim);
         }
     }
 
@@ -406,6 +424,7 @@ impl ScreenTransApp {
                 "variant": MODEL_VARIANT,
                 "phase": st.model_phase,
                 "error": st.model_error,
+                "notice": st.model_notice,
                 "port": st.model_port,
                 "sha256": model::GGUF_SHA256,
                 "bytes": model::GGUF_BYTES,
@@ -536,6 +555,7 @@ impl ScreenTransApp {
             }
             "window_hide" => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.pending_trim = true;
                 Ok(json!({"visible": false}))
             }
             "app_exit" => {
@@ -735,6 +755,7 @@ impl eframe::App for ScreenTransApp {
             if self.cfg.close_to_tray && !self.exit_requested {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.pending_trim = true;
             }
         }
         if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Comma)) {
@@ -757,6 +778,33 @@ impl eframe::App for ScreenTransApp {
 
         let st = self.shared.status_snapshot();
         let frame_snapshot = self.shared.frame.lock().unwrap().clone();
+
+        // 空闲自动关闭模型：模型就绪、翻译已停止且无活动超过 idle_unload_secs → 关闭 llama-server（仅留主程序，CPU 归零）
+        let unload_secs = self.cfg.idle_unload_secs;
+        if st.model_phase == "ready" && st.pipeline != "running" && unload_secs > 0 {
+            let idle = self.shared.idle_ms();
+            let limit = unload_secs as u64 * 1000;
+            if idle >= limit {
+                if !self.idle_unloading {
+                    self.idle_unloading = true;
+                    self.shared.touch_activity();
+                    let tx = self.shared.model_tx.lock().unwrap().clone();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(ModelMsg::Stop);
+                    }
+                    self.shared.set_status(|s| {
+                        s.model_notice = format!(
+                            "空闲 {unload_secs} 秒，模型已自动关闭以释放内存与显存"
+                        );
+                    });
+                }
+            } else {
+                // 只安排一次到期唤醒，不做周期轮询
+                ctx.request_repaint_after(Duration::from_millis(limit - idle));
+            }
+        } else if st.model_phase != "ready" {
+            self.idle_unloading = false;
+        }
 
         let logical_w = ctx.content_rect().width();
         let compact = logical_w < 980.0 || self.cfg.sidebar == "compact";
@@ -913,6 +961,11 @@ impl eframe::App for ScreenTransApp {
         if self.cfg_dirty && self.cfg_last_change.elapsed() >= Duration::from_millis(350) {
             self.commit_config();
             self.flush_mcp_restart();
+        }
+        // 本帧绘制结束后收缩工作集（隐藏到托盘 / 停止翻译后的空闲态）
+        if self.pending_trim {
+            self.pending_trim = false;
+            crate::winutil::trim_current_process();
         }
     }
 
@@ -1185,6 +1238,7 @@ impl ScreenTransApp {
                     "3. 点击「开始翻译」：程序先探测本地 OCR 服务，随后持续监测区域画面并实时覆盖中文译文。",
                     "4. 点击「停止翻译」：隐藏覆盖层，保留区域与已加载模型；可再次开始翻译或重新选择区域。",
                     "5. 点击「关闭模型」：结束本机推理进程并释放显存。",
+                    "6. 模型就绪且停止翻译后空闲达到设定秒数（默认 60 秒）会自动关闭模型进程，只保留主程序（空闲 CPU 为 0）；可在「设置 → 模型 → 空闲自动关闭模型」调整，0 表示不自动关闭。",
                 ],
             ),
             (
@@ -1380,6 +1434,20 @@ impl ScreenTransApp {
             self.cfg.use_history = hist;
             self.touch_cfg();
         }
+        setting_row(ui, p, m, "空闲自动关闭模型", "模型就绪且无翻译活动超过该秒数后自动关闭模型进程，回到零 CPU 占用（0 = 关闭）", cw, |ui| {
+            let mut v = self.cfg.idle_unload_secs as f32;
+            let fmt = |x: f32| {
+                if x < 1.0 {
+                    "关闭".to_string()
+                } else {
+                    format!("{x:.0} 秒")
+                }
+            };
+            if slider_control(ui, p, m, &mut v, 0.0, 300.0, 10.0, "空闲自动关闭模型（秒）", fmt, cw) {
+                self.cfg.idle_unload_secs = v.round() as u32;
+                self.touch_cfg();
+            }
+        });
     }
 
     fn settings_ocr(&mut self, ui: &mut Ui, p: Palette, m: theme::DensityMetrics) {
@@ -1574,6 +1642,14 @@ fn compute_banner(st: &Status, cfg: &Config) -> (StatusKind, String, String) {
             StatusKind::Info,
             "[信息] 模型加载中…".into(),
             "正在启动本地推理服务并载入权重，请稍候。".into(),
+        );
+    }
+    if st.model_phase == "stopped" && !st.model_notice.is_empty() {
+        return (
+            StatusKind::Info,
+            format!("[信息] {}", st.model_notice),
+            "再次翻译前请点击「启动模型」；空闲自动关闭时间可在「设置 → 模型」调整（0 = 关闭）。"
+                .into(),
         );
     }
     if st.model_phase == "stopped" {

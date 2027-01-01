@@ -48,6 +48,8 @@ pub struct HistoryEntry {
 pub struct Status {
     pub model_phase: String,
     pub model_error: String,
+    /// 模型被空闲自动关闭后的提示（非错误）；手动关闭/重新启动时清空。
+    pub model_notice: String,
     pub model_port: u16,
     pub pipeline: String,
     pub pipeline_error: String,
@@ -68,6 +70,7 @@ impl Default for Status {
         Self {
             model_phase: "stopped".into(),
             model_error: String::new(),
+            model_notice: String::new(),
             model_port: 0,
             pipeline: "idle".into(),
             pipeline_error: String::new(),
@@ -97,6 +100,8 @@ pub struct Shared {
     pub app_tx: Mutex<Option<Sender<AppCommand>>>,
     pub ui_tx: Mutex<Option<Sender<UiEvent>>>,
     pub model_pid: std::sync::atomic::AtomicU32,
+    /// 最近一次“活动”时间（UNIX 毫秒）：模型就绪、翻译轮询、翻译请求都会刷新。
+    pub activity_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -113,7 +118,19 @@ impl Shared {
             app_tx: Mutex::new(None),
             ui_tx: Mutex::new(None),
             model_pid: std::sync::atomic::AtomicU32::new(0),
+            activity_ms: std::sync::atomic::AtomicU64::new(crate::winutil::now_ms()),
         })
+    }
+
+    pub fn touch_activity(&self) {
+        self.activity_ms
+            .store(crate::winutil::now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn idle_ms(&self) -> u64 {
+        crate::winutil::now_ms().saturating_sub(
+            self.activity_ms.load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     pub fn notify(&self) {
