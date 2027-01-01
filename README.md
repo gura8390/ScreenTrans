@@ -198,4 +198,4 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Release -Package -Test
 - 翻译模型：`zhiyi-ime/zhiyi-ime-translator-0.5B`（Apache-2.0）。
 - 推理运行时：llama.cpp（MIT），预编译包 b13865。
 - 界面规范与 theme/widgets/event_loop：移植自本工作区「澄明原生工具风」与 OCR 工程同源实现。
-- 内嵌字体：方正公文楷体（随工作区规范提供）。
+
