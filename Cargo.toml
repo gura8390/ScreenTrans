@@ -1,6 +1,6 @@
 [package]
 name = "screentrans"
-version = "0.1.0-p2"
+version = "0.1.0-p3"
 edition = "2024"
 rust-version = "1.95"
 description = "屏幕实译：日文 Galgame 选区实时翻译覆盖工具"

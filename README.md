@@ -4,7 +4,7 @@
 
 **覆盖层只做屏幕像素覆盖：不修改、不注入、不保存、不写回任何原程序/游戏的内容。**
 
-- 版本：0.1.0-p2（缺陷修复 + 界面规范整改 + 性能优化）
+- 版本：0.1.0-p3（控件列与崩溃信号竞态修复；含 0.1.0-p2 的缺陷修复与界面规范整改、0.1.0-p1 的性能优化）
 - 平台：Windows 10 2004+ / Windows 11 x64（PerMonitorV2 DPI）
 - 技术栈：Rust 1.95 + eframe/egui 0.33.3（Glow + AccessKit）+ windows-sys 0.61
 - 仓库：https://github.com/gura8390/ScreenTrans
@@ -130,7 +130,7 @@ powershell -ExecutionPolicy Bypass -File tools\fetch-runtime.ps1
 # Debug 构建 + 单测
 powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Test
 
-# Release 构建 + 单测 + 便携包（dist\ScreenTrans 与 dist\ScreenTrans-<版本>-win-x64.zip，含 SHA256SUMS.txt）
+# Release 构建 + 单测 + 便携包（dist\ScreenTrans 与 dist\\ScreenTrans-<版本>-win-x64.zip，含 SHA256SUMS.txt））
 # 包内运行时位于 dist\ScreenTrans\runtime\{llama-vulkan,llama-cpu,models}，与 exe 同级（脱离源码目录可独立运行）
 powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Release -Package -Test
 
@@ -139,7 +139,7 @@ powershell -ExecutionPolicy Bypass -File tools\tests\run-package-gate.ps1
 ```
 
 - `tools\build.ps1` 自动用 `vswhere` 或 `C:\BuildTools` 定位 `vcvars64.bat`；若系统未安装 Windows SDK 库，会自动尝试 `sdk-libs\`、`D:\codex\05-环境\YuYbUuRu-build\windows-sdk-x64\c`，也可用 `-SdkLibraryRoot` / `-VisualStudioPath` 指定。
-- 版本号单一来源为 `Cargo.toml` 的 `version`（当前 `0.1.0-p2`）；`build.rs` 将其映射为 Windows 四段数字版本 `0.1.0.2` 写入 manifest 与 RT_VERSION（VS_VERSION_INFO）资源，压缩包名与测试版本断言都读同一来源。
+- 版本号单一来源为 `Cargo.toml` 的 `version`（当前 `0.1.0-p3`）；`build.rs` 将其映射为 Windows 四段数字版本 `0.1.0.3` 写入 manifest 与 RT_VERSION（VS_VERSION_INFO）资源，压缩包名与测试版本断言都读同一来源。
 - 源码仓库未包含 `runtime/`（约 600 MB 解压后）与 `target/`、`dist/`。
 
 ## 6. 配置
@@ -187,7 +187,7 @@ powershell -ExecutionPolicy Bypass -File tools\tests\run-package-gate.ps1
 
 - 单元测试：`cargo test`（17 项：pipeline 段落合并 4 + LRU 1；config 默认值/归一化/严格校验/补丁/JSON 往返 5；model clean_output/build_prompt/tail_chars 3；capture 变化占比/缩略图/全黑/中位色密采样 4）。
 - 后台端到端：`tools\tests\run-e2e.ps1`（需先手动启动本机 OCR 服务）。脚本以隔离数据目录 `--minimized` 启动程序，通过环境变量 `SCREENTRANS_TEST_CAPTURE` 用夹具 PNG 代替真实截屏、`SCREENTRANS_TEST_OVERLAY_DUMP` 把覆盖层渲染结果转储为 PNG/JSON（不显示任何窗口），再用 MCP 驱动完整流程并用 OCR 复核覆盖层转储 PNG 中的中文。
-- 打包门禁：`tools\tests\run-package-gate.ps1` 把 zip 解压到 `%TEMP%\ScreenTrans-gate-*`（仓库外），用解压出的 exe 运行 `run-e2e.ps1`，验证「脱离源码目录仍按 `exe目录\runtime\...` 找到模型与 llama-server」。
+- 打包门禁：`tools\tests\run-package-gate.ps1` 把 zip 解压到仓库外的任务目录 `<工作区>\_tasks\ScreenTrans\gate-<task-id>\`（带 `manifest.json`，cleanup=auto；仓库不在工作区内时回退 `%TEMP%`），用解压出的 exe 运行 `run-e2e.ps1`，验证「脱离源码目录仍按 `exe目录\runtime\...` 找到模型与 llama-server」。`run-e2e.ps1` 的隔离数据目录同样落在 `_tasks\ScreenTrans\e2e-<task-id>\`（同样带 manifest 并自动清理）。
 - 缺陷修复回归：`tools\tests\t_fixes.py`（`online`：region_select 拒绝、日志轮转、崩溃检测/重启、配置热更新；`retain`：OCR 掉线保留上一帧并自动恢复；`placement-set / placement-check / placement-bad`：窗口位置记忆与越界居中）。
 - 其他专项：`t_overlay.py`（真实分层窗口/托盘/单实例；版本断言读取 `Cargo.toml`）、`t_persist.py`（配置持久化）、`t_autostart.py`、`t_soak.py`。
 - 可见界面实测：`docs/screenshots/01…10`（实时翻译 / 译文记录 / 使用说明 / 设置五页 / 端口聚焦 / 关于），均来自 0.1.0-p2 release 构建，经 AccessKit UIA 实际点击并截图核对。

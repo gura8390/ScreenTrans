@@ -1745,7 +1745,8 @@ impl ScreenTransApp {
             self.touch_cfg();
         }
         setting_row(ui, p, m, "MCP 端口", "1024–65535；修改后立即重启 MCP 服务", cw, |ui| {
-            let resp = text_input_resp(ui, p, m, &mut self.mcp_port_text, 140.0, "1227");
+            // 控件列宽 240 pt：端口框固定 100 pt（5 位数字足够）；「复制接入信息」按钮移到下方地址行，避免撑破弹窗
+            let resp = text_input_resp(ui, p, m, &mut self.mcp_port_text, 100.0, "1227");
             if resp.changed() {
                 // 仅允许数字：非数字字符（含粘贴内容）即时剔除，最多 5 位
                 if !self.mcp_port_text.chars().all(|c| c.is_ascii_digit()) {
@@ -1779,18 +1780,6 @@ impl ScreenTransApp {
                     None => self.mcp_port_text = self.cfg.mcp_port.to_string(),
                 }
             }
-            ui.add_space(6.0);
-            if widgets::styled_button(ui, p, m, "复制接入信息", ButtonKind::Secondary, true, false).clicked() {
-                let addr = if self.mcp_url.is_empty() {
-                    format!("http://127.0.0.1:{}/mcp", self.cfg.mcp_port)
-                } else {
-                    self.mcp_url.clone()
-                };
-                let text = format!(
-                    "{{\"mcpServers\":{{\"screentrans\":{{\"url\":\"{addr}\"}}}}}}"
-                );
-                ctx.copy_text(text);
-            }
         });
         let addr = if self.mcp_url.is_empty() {
             if !self.mcp_error.is_empty() {
@@ -1805,6 +1794,13 @@ impl ScreenTransApp {
         };
         ui.add_space(2.0);
         ui.add(egui::Label::new(RichText::new(format!("当前接入地址：{addr}")).size(m.secondary_size).color(p.text_secondary)).selectable(true));
+        ui.add_space(6.0);
+        if widgets::styled_button(ui, p, m, "复制接入信息", ButtonKind::Secondary, true, false).clicked() {
+            let text = format!(
+                "{{\"mcpServers\":{{\"screentrans\":{{\"url\":\"{addr}\"}}}}}}"
+            );
+            ctx.copy_text(text);
+        }
         ui.add_space(6.0);
         ui.add(egui::Label::new(RichText::new("客户端配置示例（复制接入信息可得到完整 JSON）：").size(m.caption_size).color(p.text_muted)).selectable(true));
         let example_addr = if self.mcp_url.is_empty() {

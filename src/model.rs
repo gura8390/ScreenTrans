@@ -32,14 +32,23 @@ pub enum ModelMsg {
     },
     /// 停止翻译后收缩 llama-server 的工作集（释放文件缓存页，不卸载模型）。
     Trim,
-    /// 监控线程检测到 llama-server 进程已经退出（崩溃/被外部结束）。
-    Crashed,
+    /// 监控线程检测到 llama-server 进程已经退出（崩溃/被外部结束）；携带子进程 PID 以丢弃过期信号。
+    Crashed(u32),
     Shutdown,
 }
 
 struct Running {
     child: Child,
     port: u16,
+}
+
+/// 仅当崩溃信号携带的 PID 与当前运行的子进程一致时才取走它；过期信号（快速停启后旧监控线程迟到）返回 None 并保留 running。
+fn take_crashed_if_pid(running: &mut Option<Running>, pid: u32) -> Option<Running> {
+    if running.as_ref().map(|r| r.child.id()) == Some(pid) {
+        running.take()
+    } else {
+        None
+    }
 }
 
 enum WaitOutcome {
@@ -62,6 +71,7 @@ pub fn spawn_model_worker(shared: Arc<Shared>) -> (Sender<ModelMsg>, std::thread
 /// 阻塞监控 llama-server 进程句柄：进程退出时向 worker 发送 `Crashed`。
 /// 使用独立线程阻塞在 `WaitForSingleObject`，空闲零 CPU；句柄用 DuplicateHandle 复制，避免与 Child 所有权竞争。
 fn spawn_crash_monitor(child: &Child, tx: Sender<ModelMsg>) {
+    let pid = child.id();
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -93,7 +103,7 @@ fn spawn_crash_monitor(child: &Child, tx: Sender<ModelMsg>) {
                     let handle = dup_addr as HANDLE;
                     WaitForSingleObject(handle, INFINITE);
                     CloseHandle(handle);
-                    let _ = tx.send(ModelMsg::Crashed);
+                    let _ = tx.send(ModelMsg::Crashed(pid));
                 });
         }
     }
@@ -188,8 +198,10 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<ModelMsg>, self_tx: Sender<Mode
                 }
                 crate::winutil::trim_current_process();
             }
-            ModelMsg::Crashed => {
-                if let Some(mut r) = running.take() {
+            ModelMsg::Crashed(pid) => {
+                // 仅当信号指向当前运行的子进程才按崩溃处理；快速停启后旧监控线程迟到的过期信号直接丢弃，
+                // 避免误拿走新进程并阻塞在 child.wait() 上。
+                if let Some(mut r) = take_crashed_if_pid(&mut running, pid) {
                     let _ = r.child.wait();
                     shared.model_pid.store(0, std::sync::atomic::Ordering::SeqCst);
                     let is_ready = shared.status.lock().unwrap().model_phase == "ready";
@@ -381,7 +393,7 @@ fn wait_ready(child: &mut Child, port: u16, rx: &Receiver<ModelMsg>) -> WaitOutc
                 ModelMsg::Trim => {
                     crate::winutil::trim_process(child.id());
                 }
-                ModelMsg::Start { .. } | ModelMsg::Crashed => {}
+                ModelMsg::Start { .. } | ModelMsg::Crashed(_) => {}
             }
         }
         std::thread::sleep(Duration::from_millis(120));
@@ -502,5 +514,28 @@ mod tests {
         assert_eq!(tail_chars(s, 4), "気だね。");
         assert_eq!(tail_chars("abc", 10), "abc");
         assert_eq!(tail_chars("日本語テスト", 0), "");
+    }
+
+    #[test]
+    fn stale_crashed_signal_is_ignored_by_pid() {
+        // 用快速退出的子进程模拟 llama-server：只有 PID 匹配的 Crashed 才能取走 running
+        let child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .expect("spawn cmd");
+        let pid = child.id();
+        let mut running = Some(Running { child, port: 0 });
+        // 旧监控线程迟到信号（PID 不匹配）：不得取走新进程
+        assert!(take_crashed_if_pid(&mut running, pid.wrapping_add(1)).is_none());
+        assert!(running.is_some(), "stale Crashed must keep the new running child");
+        // 匹配 PID：取走并按崩溃处理
+        let taken = take_crashed_if_pid(&mut running, pid);
+        assert!(taken.is_some());
+        assert!(running.is_none(), "matching Crashed takes the child once");
+        if let Some(mut r) = taken {
+            let _ = r.child.wait();
+        }
+        // 已经取走后再次收到同一信号的重复投递：忽略
+        assert!(take_crashed_if_pid(&mut running, pid).is_none());
     }
 }

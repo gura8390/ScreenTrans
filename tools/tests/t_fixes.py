@@ -1,4 +1,4 @@
-"""0.1.0-p2 缺陷修复回归脚本。
+"""缺陷修复回归脚本（版本断言读取 Cargo.toml）。
 
 模式（argv[1]）：
   online           在线：region_select 拒绝、日志轮转、模型崩溃检测与重启、配置热更新（覆盖层不透明度/轮询）
@@ -9,7 +9,7 @@
 
 公共环境：SCREENTRANS_MCP_URL（默认 1227）、应用以 --minimized 启动并隔离 SCREENTRANS_DATA_DIR。
 """
-import sys, os, json, time, ctypes, subprocess
+import sys, os, json, time, ctypes, subprocess, re
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp import call, rpc, notify
 
@@ -18,6 +18,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = os.path.join(HERE, "fixtures", "dialog.png")
 FIXTURE2 = os.path.join(HERE, "fixtures", "dialog2.png")
 FAIL = []
+
+_cargo = os.path.join(HERE, "..", "..", "Cargo.toml")
+EXPECT_VERSION = re.search(r'^version\s*=\s*"([^"]+)"', open(_cargo, encoding="utf-8").read(), re.M).group(1)
 
 # 让本脚本进程为 PerMonitorV2 DPI 感知，GetWindowRect / SystemParametersInfo 返回物理像素，
 # 与 ScreenTrans（PerMonitorV2）记录的坐标处于同一坐标系
@@ -116,7 +119,7 @@ def mode_online():
     st = call("app_get_status")[1]
     cfg = call("get_config")[1]
     print("version:", st["version"], "| log_dir data dir:", cfg.get("mcp_port"))
-    expect(st["version"] == "0.1.0-p2", "status version == 0.1.0-p2")
+    expect(st["version"] == EXPECT_VERSION, f"status version == Cargo.toml ({EXPECT_VERSION})")
 
     # 1) region_select 在模型未就绪时返回真错误
     ok, res = call("region_select")
