@@ -97,7 +97,7 @@ unsafe fn run_tray(
         });
         let ctx_ptr = Box::into_raw(ctx);
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW,
@@ -241,6 +241,7 @@ extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             if id != TRAY_ID {
                 return 0;
             }
+            // NOTIFYICON_VERSION_4：右键只响应 WM_CONTEXTMENU；左键/回车打开主窗口
             match event {
                 NIN_SELECT | NIN_KEYSELECT_LOCAL | WM_LBUTTONUP => {
                     send_event(ctx, UiEvent::TrayOpenMain);

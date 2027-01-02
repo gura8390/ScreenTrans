@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     // 通用
@@ -40,6 +40,12 @@ pub struct Config {
     // 本地服务
     pub mcp_enabled: bool,
     pub mcp_port: u16,
+    // 窗口位置记忆（物理像素 + 所在显示器设备名；退出时记录，启动时校验后恢复）
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
+    pub window_w: Option<i32>,
+    pub window_h: Option<i32>,
+    pub window_monitor: Option<String>,
 }
 
 impl Default for Config {
@@ -73,6 +79,11 @@ impl Default for Config {
             overlay_min_font: 10.0,
             mcp_enabled: true,
             mcp_port: 1227,
+            window_x: None,
+            window_y: None,
+            window_w: None,
+            window_h: None,
+            window_monitor: None,
         }
     }
 }
@@ -142,8 +153,8 @@ impl Config {
             self.ctx_size = 1024;
         }
         self.max_tokens = self.max_tokens.clamp(32, 256);
-        if self.idle_unload_secs > 3600 {
-            self.idle_unload_secs = 3600;
+        if self.idle_unload_secs > 600 {
+            self.idle_unload_secs = 600;
         }
         if !self.ocr_url.starts_with("http://") {
             self.ocr_url = "http://127.0.0.1:1225".into();
@@ -176,6 +187,12 @@ impl Config {
         self.overlay_min_font = self.overlay_min_font.clamp(8.0, 24.0);
         if self.mcp_port < 1024 {
             self.mcp_port = 1227;
+        }
+        if let Some(w) = self.window_w {
+            self.window_w = Some(w.clamp(200, 20000));
+        }
+        if let Some(h) = self.window_h {
+            self.window_h = Some(h.clamp(150, 20000));
         }
         self.clone()
     }
@@ -222,8 +239,13 @@ impl Config {
         if !(32..=256).contains(&self.max_tokens) {
             return Err("max_tokens 必须在 32–256 之间".into());
         }
-        if self.idle_unload_secs > 3600 {
-            return Err("idle_unload_secs 必须在 0–3600 之间".into());
+        if self.idle_unload_secs > 600 {
+            return Err("idle_unload_secs 必须在 0–600 之间".into());
+        }
+        if let (Some(w), Some(h)) = (self.window_w, self.window_h) {
+            if !(200..=20000).contains(&w) || !(150..=20000).contains(&h) {
+                return Err("window_w / window_h 超出允许范围（200–20000 / 150–20000）".into());
+            }
         }
         if !self.ocr_url.starts_with("http://") {
             return Err("ocr_url 必须以 http:// 开头（本机 OCR 的本地 HTTP 服务）".into());
@@ -283,4 +305,97 @@ pub fn apply_patch(mut cfg: Config, patch: &serde_json::Value) -> Result<Config,
     cfg = serde_json::from_value(cur).map_err(|e| format!("配置值类型或取值无效：{e}"))?;
     cfg.validate_strict()?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_are_valid_and_expected() {
+        let c = Config::default();
+        c.validate_strict().expect("default config must validate");
+        assert_eq!(c.ui_scale, 1.0);
+        assert_eq!(c.ctx_size, 1024);
+        assert_eq!(c.idle_unload_secs, 60);
+        assert_eq!(c.poll_ms, 250);
+        assert_eq!(c.mcp_port, 1227);
+        assert_eq!(c.ocr_url, "http://127.0.0.1:1225");
+        assert!(c.window_x.is_none());
+    }
+
+    #[test]
+    fn normalize_clamps_and_repairs() {
+        let mut c = Config::default();
+        c.ui_scale = 9.0;
+        c.poll_ms = 10;
+        c.stable_ms = 99999;
+        c.change_threshold = -1.0;
+        c.idle_unload_secs = 99999;
+        c.ctx_size = 777;
+        c.ocr_url = "ftp://bad".into();
+        c.overlay_min_font = 99.0;
+        c.mcp_port = 80;
+        c.window_w = Some(99999);
+        c.window_h = Some(99999);
+        let n = c.normalize();
+        assert_eq!(n.ui_scale, 1.75);
+        assert_eq!(n.poll_ms, 150);
+        assert_eq!(n.stable_ms, 1500);
+        assert_eq!(n.change_threshold, 0.2);
+        assert_eq!(n.idle_unload_secs, 600);
+        assert_eq!(n.ctx_size, 1024);
+        assert_eq!(n.ocr_url, "http://127.0.0.1:1225");
+        assert_eq!(n.overlay_min_font, 24.0);
+        assert_eq!(n.mcp_port, 1227);
+        n.validate_strict().expect("normalized config still valid");
+    }
+
+    #[test]
+    fn strict_validation_rejects_bad_values() {
+        let mut c = Config::default();
+        c.ui_scale = 2.0;
+        assert!(c.validate_strict().unwrap_err().contains("ui_scale"));
+        let mut c = Config::default();
+        c.poll_ms = 5000;
+        assert!(c.validate_strict().unwrap_err().contains("poll_ms"));
+        let mut c = Config::default();
+        c.idle_unload_secs = 601;
+        assert!(c.validate_strict().unwrap_err().contains("idle_unload_secs"));
+        let mut c = Config::default();
+        c.ocr_url = "ftp://x".into();
+        assert!(c.validate_strict().unwrap_err().contains("ocr_url"));
+        let mut c = Config::default();
+        c.mcp_port = 80;
+        assert!(c.validate_strict().unwrap_err().contains("mcp_port"));
+    }
+
+    #[test]
+    fn apply_patch_merges_known_fields_and_rejects_unknown() {
+        let c = Config::default();
+        let c2 = apply_patch(c.clone(), &json!({"poll_ms": 300, "overlay_opacity": 80.0})).unwrap();
+        assert_eq!(c2.poll_ms, 300);
+        assert_eq!(c2.overlay_opacity, 80.0);
+        assert_eq!(c2.stable_ms, c.stable_ms);
+        let err = apply_patch(c.clone(), &json!({"nope": 1})).unwrap_err();
+        assert!(err.contains("未知配置项"));
+        assert!(apply_patch(c.clone(), &json!({"mcp_port": "x"})).is_err());
+        assert!(apply_patch(c.clone(), &json!({"poll_ms": 10})).is_err());
+        assert!(apply_patch(c, &json!({"ui_scale": 3.0})).is_err());
+    }
+
+    #[test]
+    fn round_trips_through_json_with_window_fields() {
+        let mut c = Config::default();
+        c.window_x = Some(120);
+        c.window_y = Some(-60);
+        c.window_w = Some(1000);
+        c.window_h = Some(680);
+        c.window_monitor = Some(r"\\.\DISPLAY1".into());
+        let s = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&s).unwrap();
+        assert_eq!(c, back);
+        assert_eq!(back.window_monitor.as_deref(), Some(r"\\.\DISPLAY1"));
+    }
 }

@@ -2151,7 +2151,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "screentrans"
-version = "0.1.0-p1"
+version = "0.1.0-p2"
 dependencies = [
  "anyhow",
  "base64",
@@ -2161,6 +2161,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tiny_http",
+ "windows",
  "windows-sys 0.61.2",
  "winit",
 ]

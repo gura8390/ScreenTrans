@@ -65,7 +65,8 @@ fn main() {
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("屏幕实译")
-        .with_inner_size([1000.0, 680.0])
+        // 默认窗口逻辑宽度确保内容区 ≥ 980 pt，首启/重启默认完整展示侧栏（窄窗才自动折叠）
+        .with_inner_size([1120.0, 720.0])
         .with_min_inner_size([820.0, 540.0])
         .with_visible(!startup_minimized);
     if let Some(icon) = load_icon() {

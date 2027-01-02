@@ -1,8 +1,13 @@
 //! 翻译覆盖层：置顶、逐像素 alpha、点击穿透（WS_EX_TRANSPARENT），并排除在屏幕截图之外。
+//!
+//! 线程模型：覆盖层线程创建窗口后运行标准 Win32 消息循环（GetMessageW 阻塞，空闲零 CPU，
+//! 不再阻塞系统广播消息）；发送方 `send_overlay_msg` 先投递通道消息，再向窗口 PostMessage
+//! 一个 `WM_OVERLAY_RENDER` 唤醒消息泵处理。DIB 缓冲按选区尺寸复用，避免每次重绘重建 GDI 对象。
 
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use image::RgbaImage;
 use serde::Serialize;
@@ -12,6 +17,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::gdi::LayerDib;
 use crate::shared::{Region, Shared};
 use crate::winutil::{hinstance, to_wide};
+
+/// 发送方 → 覆盖层线程的唤醒消息（覆盖层线程在 GetMessageW 中阻塞等待）。
+const WM_OVERLAY_RENDER: u32 = WM_APP + 10;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct OverlayItem {
@@ -42,6 +50,25 @@ pub enum OverlayMsg {
     Shutdown,
 }
 
+/// 向覆盖层线程投递消息并唤醒其消息循环。返回通道是否仍连通。
+pub fn send_overlay_msg(shared: &Shared, msg: OverlayMsg) -> bool {
+    let tx = shared.overlay_tx.lock().unwrap().clone();
+    let ok = if let Some(tx) = tx {
+        tx.send(msg).is_ok()
+    } else {
+        false
+    };
+    if ok {
+        let h = shared.overlay_hwnd.load(Ordering::SeqCst);
+        if h != 0 {
+            unsafe {
+                PostMessageW(h as HWND, WM_OVERLAY_RENDER, 0, 0);
+            }
+        }
+    }
+    ok
+}
+
 pub fn spawn_overlay(shared: Arc<Shared>) -> (std::sync::mpsc::Sender<OverlayMsg>, std::thread::JoinHandle<()>) {
     let (tx, rx) = std::sync::mpsc::channel::<OverlayMsg>();
     let handle = std::thread::Builder::new()
@@ -51,18 +78,27 @@ pub fn spawn_overlay(shared: Arc<Shared>) -> (std::sync::mpsc::Sender<OverlayMsg
     (tx, handle)
 }
 
-fn worker_loop(shared: Arc<Shared>, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
-    let dump_dir: Option<PathBuf> = std::env::var_os("SCREENTRANS_TEST_OVERLAY_DUMP").map(PathBuf::from);
-    let mut hwnd: HWND = null_mut();
-    if dump_dir.is_none() {
-        match unsafe { create_window() } {
-            Ok(h) => hwnd = h,
-            Err(e) => {
-                shared.set_status(|s| s.pipeline_error = format!("覆盖层创建失败：{e}"));
-            }
+struct OverlayWorker {
+    shared: Arc<Shared>,
+    dump_dir: Option<PathBuf>,
+    hwnd: HWND,
+    dib: Option<LayerDib>,
+    last: Option<(Region, Vec<OverlayItem>, OverlayStyle)>,
+}
+
+impl OverlayWorker {
+    fn new(shared: Arc<Shared>, dump_dir: Option<PathBuf>, hwnd: HWND) -> Self {
+        Self {
+            shared,
+            dump_dir,
+            hwnd,
+            dib: None,
+            last: None,
         }
     }
-    while let Ok(msg) = rx.recv() {
+
+    /// 处理一条消息；返回 false 表示应退出线程（Shutdown）。
+    fn handle(&mut self, msg: OverlayMsg) -> bool {
         match msg {
             OverlayMsg::Render {
                 region,
@@ -70,67 +106,174 @@ fn worker_loop(shared: Arc<Shared>, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
                 style,
             } => {
                 if !region.valid() {
-                    continue;
+                    return true;
                 }
-                match render_frame(&region, &items, &style) {
-                    Ok(dib) => {
-                        if let Some(dir) = &dump_dir {
-                            if let Err(e) = dump_frame(dir, &region, &dib, &items, true) {
-                                shared.set_status(|s| s.pipeline_error = format!("覆盖层转储失败：{e}"));
-                            }
-                            shared.set_status(|s| s.overlay_visible = true);
-                        } else if !hwnd.is_null() {
-                            unsafe {
-                                SetWindowPos(
-                                    hwnd,
-                                    HWND_TOPMOST,
-                                    region.x,
-                                    region.y,
-                                    region.w as i32,
-                                    region.h as i32,
-                                    SWP_NOACTIVATE,
-                                );
-                            }
-                            match dib.update_layered(hwnd, region.x, region.y) {
-                                Ok(()) => {
-                                    unsafe {
-                                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                                    }
-                                    shared.set_status(|s| s.overlay_visible = true);
-                                }
-                                Err(e) => {
-                                    shared.set_status(|s| {
-                                        s.overlay_visible = false;
-                                        s.pipeline_error = format!("覆盖层绘制失败：{e}");
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        shared.set_status(|s| s.pipeline_error = format!("覆盖层绘制失败：{e}"));
-                    }
-                }
+                self.last = Some((region, items.clone(), style.clone()));
+                self.render_now(&region, &items, &style);
+                true
             }
             OverlayMsg::Hide => {
-                if let Some(dir) = &dump_dir {
+                self.last = None;
+                if let Some(dir) = &self.dump_dir {
                     let _ = std::fs::create_dir_all(dir);
                     let meta = serde_json::json!({"visible": false});
                     let _ = std::fs::write(dir.join("overlay.json"), meta.to_string());
                 }
-                if !hwnd.is_null() {
+                if !self.hwnd.is_null() {
                     unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
+                        ShowWindow(self.hwnd, SW_HIDE);
                     }
                 }
-                shared.set_status(|s| s.overlay_visible = false);
+                self.shared.set_status(|s| s.overlay_visible = false);
+                true
             }
-            OverlayMsg::Shutdown => break,
+            OverlayMsg::Shutdown => {
+                if !self.hwnd.is_null() {
+                    unsafe {
+                        DestroyWindow(self.hwnd);
+                    }
+                }
+                self.shared.set_status(|s| s.overlay_visible = false);
+                false
+            }
         }
     }
-    if !hwnd.is_null() {
+
+    fn rerender_last(&mut self) {
+        if let Some((region, items, style)) = self.last.clone() {
+            self.render_now(&region, &items, &style);
+        }
+    }
+
+    fn render_now(&mut self, region: &Region, items: &[OverlayItem], style: &OverlayStyle) {
+        let mut dib = match self.dib.take() {
+            Some(d) if d.w == region.w.max(1) as i32 && d.h == region.h.max(1) as i32 => d,
+            _ => match LayerDib::new(region.w, region.h) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.shared
+                        .set_status(|s| s.pipeline_error = format!("覆盖层绘制失败：{e}"));
+                    return;
+                }
+            },
+        };
+        if let Err(e) = render_into(&mut dib, region, items, style) {
+            self.dib = Some(dib);
+            self.shared
+                .set_status(|s| s.pipeline_error = format!("覆盖层绘制失败：{e}"));
+            return;
+        }
+        if let Some(dir) = &self.dump_dir {
+            if let Err(e) = dump_frame(dir, region, &dib, items, true) {
+                self.shared
+                    .set_status(|s| s.pipeline_error = format!("覆盖层转储失败：{e}"));
+            }
+            self.shared.set_status(|s| s.overlay_visible = true);
+            self.dib = Some(dib);
+            return;
+        }
+        if self.hwnd.is_null() {
+            self.dib = Some(dib);
+            return;
+        }
         unsafe {
-            DestroyWindow(hwnd);
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                region.x,
+                region.y,
+                region.w as i32,
+                region.h as i32,
+                SWP_NOACTIVATE,
+            );
+        }
+        match dib.update_layered(self.hwnd, region.x, region.y) {
+            Ok(()) => {
+                unsafe {
+                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+                self.shared.set_status(|s| s.overlay_visible = true);
+            }
+            Err(e) => {
+                self.shared.set_status(|s| {
+                    s.overlay_visible = false;
+                    s.pipeline_error = format!("覆盖层绘制失败：{e}");
+                });
+            }
+        }
+        self.dib = Some(dib);
+    }
+}
+
+fn worker_loop(shared: Arc<Shared>, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
+    let dump_dir: Option<PathBuf> = std::env::var_os("SCREENTRANS_TEST_OVERLAY_DUMP").map(PathBuf::from);
+    if let Some(dir) = dump_dir {
+        // 测试转储模式：不创建窗口，阻塞等待消息（空闲零 CPU）
+        let mut w = OverlayWorker::new(shared.clone(), Some(dir), null_mut());
+        while let Ok(msg) = rx.recv() {
+            if !w.handle(msg) {
+                break;
+            }
+        }
+        shared.set_status(|s| s.overlay_visible = false);
+        return;
+    }
+    let hwnd = match unsafe { create_window() } {
+        Ok(h) => h,
+        Err(e) => {
+            shared.set_status(|s| s.pipeline_error = format!("覆盖层创建失败：{e}"));
+            // 无窗口可泵消息：阻塞等待直到 Shutdown，避免空转
+            loop {
+                match rx.recv() {
+                    Ok(OverlayMsg::Shutdown) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            return;
+        }
+    };
+    shared.overlay_hwnd.store(hwnd as isize, Ordering::SeqCst);
+    let mut w = OverlayWorker::new(shared.clone(), None, hwnd);
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    loop {
+        let r = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+        if r <= 0 {
+            break;
+        }
+        if msg.message == WM_OVERLAY_RENDER {
+            // 取出本轮投递的所有覆盖层消息（最后一次 Render/Hide 生效）
+            let mut keep_going = true;
+            while let Ok(m) = rx.try_recv() {
+                if !w.handle(m) {
+                    keep_going = false;
+                    break;
+                }
+            }
+            if !keep_going {
+                break;
+            }
+        } else if msg.message == WM_DISPLAYCHANGE
+            || msg.message == WM_SETTINGCHANGE
+            || msg.message == WM_DPICHANGED
+        {
+            // 显示设置变化后按最近一次样式/内容重绘（重新置顶、重新定位）
+            w.rerender_last();
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    shared.overlay_hwnd.store(0, Ordering::SeqCst);
+    // 若循环因外部原因退出（如窗口已被销毁），确保清理窗口
+    if !w.hwnd.is_null() && unsafe { IsWindow(w.hwnd) } != 0 {
+        unsafe {
+            DestroyWindow(w.hwnd);
         }
     }
     shared.set_status(|s| s.overlay_visible = false);
@@ -142,7 +285,13 @@ unsafe extern "system" fn overlay_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    unsafe {
+        if msg == WM_DESTROY {
+            PostQuitMessage(0);
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
 }
 
 unsafe fn create_window() -> Result<HWND, String> {
@@ -222,12 +371,14 @@ fn font_px(dib: &LayerDib, item: &OverlayItem, avail_w: i32, avail_h: i32, style
     min
 }
 
-fn render_frame(
+/// 在已清空的 DIB 上绘制覆盖层内容（缓冲由调用方复用）。
+fn render_into(
+    dib: &mut LayerDib,
     region: &Region,
     items: &[OverlayItem],
     style: &OverlayStyle,
-) -> Result<LayerDib, String> {
-    let mut dib = LayerDib::new(region.w, region.h)?;
+) -> Result<(), String> {
+    dib.clear_all();
     let w = region.w as i32;
     let h = region.h as i32;
     for item in items {
@@ -240,9 +391,13 @@ fn render_frame(
         }
         let bg = item.bg;
         dib.fill_bgra(x0, y0, x1 - x0, y1 - y0, [bg[2], bg[1], bg[0], 255]);
-        let avail_w = (x1 - x0 - 4).max(8);
-        let avail_h = (y1 - y0 - 2).max(8);
-        let px = font_px(&dib, item, avail_w, avail_h, style);
+        // 极窄/极矮文本框只铺底色，不绘制文字（避免原实现 .max(8) 把文字画到框外）
+        let avail_w = x1 - x0 - 4;
+        let avail_h = y1 - y0 - 2;
+        if avail_w < 8 || avail_h < 8 {
+            continue;
+        }
+        let px = font_px(dib, item, avail_w, avail_h, style);
         let fg = text_color(bg, &style.text_mode);
         dib.draw_text(
             x0 + 2,
@@ -258,7 +413,7 @@ fn render_frame(
         );
     }
     dib.scale_alpha(style.opacity);
-    Ok(dib)
+    Ok(())
 }
 
 fn dump_frame(

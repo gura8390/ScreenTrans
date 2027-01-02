@@ -39,7 +39,7 @@ pub fn run(title: &str, options: NativeOptions, create: AppCreator<'_>) -> Resul
             repaint_at: None,
         })
         .context("窗口事件循环失败")?;
-    ensure!(created.get(), "无法初始化文字识别主窗口");
+    ensure!(created.get(), "无法初始化屏幕实译主窗口");
     Ok(())
 }
 

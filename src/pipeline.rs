@@ -1,4 +1,9 @@
 //! 翻译流水线：定时截图 → 变化检测 → 稳定等待 → OCR → 段落合并 → 翻译 → 覆盖层重绘。
+//!
+//! - 启动时在工作线程探测 OCR 服务（不阻塞 UI）；失败则回到 idle 并给出中文原因。
+//! - 运行期间每轮读取 `shared.config` 最新配置：轮询间隔/稳定等待/变化阈值即时生效，
+//!   覆盖层样式（不透明度/底色/字色/字号/最小字号）变化会立即强制重绘当前画面。
+//! - OCR 调用失败时保留覆盖层上一帧与当前译文列表，按稳定等待节奏自动重试。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -12,12 +17,15 @@ use crate::capture;
 use crate::config::Config;
 use crate::model::{ModelMsg, tail_chars};
 use crate::ocrclient::{self, OcrLine};
-use crate::overlay::{OverlayItem, OverlayMsg, OverlayStyle};
+use crate::overlay::{OverlayItem, OverlayMsg, OverlayStyle, send_overlay_msg};
 use crate::shared::{HistoryEntry, ParagraphView, Region, Shared};
 use crate::winutil::now_local_string;
 
+const CACHE_CAP: usize = 2048;
+const HISTORY_CAP: usize = 10000;
+
 pub enum PipeMsg {
-    Start { region: Region, cfg: Config },
+    Start { region: Region },
     Stop,
     Shutdown,
 }
@@ -29,15 +37,6 @@ pub fn spawn_pipeline(shared: Arc<Shared>) -> (Sender<PipeMsg>, std::thread::Joi
         .spawn(move || worker_loop(shared, rx))
         .expect("spawn pipeline");
     (tx, handle)
-}
-
-fn send_overlay(shared: &Shared, msg: OverlayMsg) -> bool {
-    let tx = shared.overlay_tx.lock().unwrap().clone();
-    if let Some(tx) = tx {
-        tx.send(msg).is_ok()
-    } else {
-        false
-    }
 }
 
 fn request_translation(shared: &Shared, text: &str, history: &str, max_tokens: u32) -> Result<String, String> {
@@ -59,18 +58,56 @@ fn request_translation(shared: &Shared, text: &str, history: &str, max_tokens: u
         .map_err(|_| "翻译超时（75 秒）".to_string())?
 }
 
-fn cache_put(
-    cache: &mut HashMap<String, String>,
-    order: &mut VecDeque<String>,
-    key: String,
-    val: String,
-) {
-    cache.insert(key.clone(), val);
-    order.push_back(key);
-    while order.len() > 2048 {
-        if let Some(k) = order.pop_front() {
-            cache.remove(&k);
+/// 真正的 LRU 翻译缓存：命中时把键移到队尾；超容量从队首淘汰最久未用项。
+struct Lru {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl Lru {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn touch(&mut self, key: &str) {
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.to_string());
+    }
+
+    fn get(&mut self, key: &str) -> Option<String> {
+        let v = self.map.get(key).cloned();
+        if v.is_some() {
+            self.touch(key);
+        }
+        v
+    }
+
+    fn put(&mut self, key: String, val: String) {
+        if !self.map.contains_key(&key) {
+            while self.map.len() >= CACHE_CAP {
+                match self.order.pop_front() {
+                    Some(k) => {
+                        self.map.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.map.insert(key.clone(), val);
+        self.touch(&key);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
@@ -86,14 +123,15 @@ fn capture_frame(test_capture: &Option<PathBuf>, region: &Region) -> Result<Rgba
 fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
     let test_capture: Option<PathBuf> = std::env::var_os("SCREENTRANS_TEST_CAPTURE").map(PathBuf::from);
     let mut running = false;
+    let mut need_probe = false;
     let mut region: Option<Region> = None;
-    let mut cfg = Config::default();
+    let mut last_cfg: Option<Config> = None;
     let mut prev_small: Vec<u8> = Vec::new();
     let mut dirty = true;
+    let mut force_cycle = false;
     let mut last_change = Instant::now();
     let mut next_tick = Instant::now();
-    let mut cache: HashMap<String, String> = HashMap::new();
-    let mut cache_order: VecDeque<String> = VecDeque::new();
+    let mut cache = Lru::new();
     let mut last_keys: HashSet<(String, String)> = HashSet::new();
     let mut prev_tail = String::new();
 
@@ -119,20 +157,21 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
         };
         if let Some(msg) = received {
             match msg {
-                PipeMsg::Start { region: r, cfg: c } => {
+                PipeMsg::Start { region: r } => {
                     running = true;
+                    need_probe = true;
                     region = Some(r);
-                    cfg = c;
                     prev_small.clear();
                     dirty = true;
+                    force_cycle = false;
                     last_change = Instant::now();
                     next_tick = Instant::now();
+                    last_cfg = None;
                     cache.clear();
-                    cache_order.clear();
                     last_keys.clear();
                     prev_tail.clear();
                     shared.set_status(|s| {
-                        s.pipeline = "running".into();
+                        s.pipeline = "starting".into();
                         s.pipeline_error.clear();
                     });
                 }
@@ -140,11 +179,11 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
                     if running {
                         stop_running(&shared, &mut running, &mut prev_small, &mut last_keys, &mut prev_tail);
                         cache.clear();
-                        cache_order.clear();
                     }
+                    need_probe = false;
                 }
                 PipeMsg::Shutdown => {
-                    let _ = send_overlay(&shared, OverlayMsg::Hide);
+                    let _ = send_overlay_msg(&shared, OverlayMsg::Hide);
                     break;
                 }
             }
@@ -156,16 +195,67 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
         if now < next_tick {
             continue;
         }
+        // 运行期热更新配置：每轮从共享状态读取最新值
+        let cur_cfg = shared.config_snapshot();
+        let mut style_changed = false;
+        if last_cfg.as_ref() != Some(&cur_cfg) {
+            if let Some(old) = &last_cfg {
+                style_changed = old.overlay_opacity != cur_cfg.overlay_opacity
+                    || old.overlay_bg != cur_cfg.overlay_bg
+                    || old.overlay_text != cur_cfg.overlay_text
+                    || old.overlay_font != cur_cfg.overlay_font
+                    || old.overlay_min_font != cur_cfg.overlay_min_font;
+            }
+            last_cfg = Some(cur_cfg.clone());
+        }
+        let cfg = cur_cfg;
+        if style_changed {
+            dirty = true;
+            force_cycle = true;
+        }
         next_tick = now + Duration::from_millis(cfg.poll_ms as u64);
         let Some(reg) = region else { continue };
         shared.touch_activity();
+
+        // 启动探测：在工作线程完成，不阻塞 UI；不在线直接回到 idle 并说明原因
+        if need_probe {
+            need_probe = false;
+            match ocrclient::probe(&cfg.ocr_url, Duration::from_millis(1200)) {
+                Ok(_) => {
+                    shared.set_status(|s| {
+                        s.ocr_online = true;
+                        s.ocr_checked = true;
+                        s.ocr_message.clear();
+                        s.pipeline = "running".into();
+                        s.pipeline_error.clear();
+                    });
+                }
+                Err(e) => {
+                    running = false;
+                    prev_small.clear();
+                    dirty = true;
+                    shared.set_status(|s| {
+                        s.ocr_online = false;
+                        s.ocr_checked = true;
+                        s.ocr_message = e.clone();
+                        s.pipeline = "idle".into();
+                        s.pipeline_error = format!(
+                            "未检测到本地 OCR 服务（{}）：{e}。请先手动启动本机 OCR 的本地服务（例如在 OCR 目录运行 OCR.exe --serve --port 1225），本程序不会代为启动。",
+                            cfg.ocr_url
+                        );
+                    });
+                    continue;
+                }
+            }
+        }
+
         let frame = match capture_frame(&test_capture, &reg) {
             Ok(f) => f,
             Err(e) => {
                 shared.set_status(|s| {
                     s.pipeline_error = format!("截图失败：{e}");
                 });
-                let _ = send_overlay(&shared, OverlayMsg::Hide);
+                let _ = send_overlay_msg(&shared, OverlayMsg::Hide);
                 shared.frame.lock().unwrap().clear();
                 continue;
             }
@@ -198,9 +288,10 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
         if !dirty {
             continue;
         }
-        if last_change.elapsed() < Duration::from_millis(cfg.stable_ms as u64) {
+        if !force_cycle && last_change.elapsed() < Duration::from_millis(cfg.stable_ms as u64) {
             continue;
         }
+        force_cycle = false;
         dirty = false;
         let cycle_start = Instant::now();
         let png = match capture::encode_png(&frame) {
@@ -230,17 +321,16 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
                 b
             }
             Err(e) => {
+                // 保留覆盖层上一帧与当前译文列表；按稳定等待节奏自动重试
                 shared.set_status(|s| {
                     s.ocr_online = false;
                     s.ocr_checked = true;
                     s.ocr_message = e.clone();
                     s.pipeline_error = format!(
-                        "本地 OCR 服务无响应（{}）：{e}。请确认本机 OCR 服务已启动。",
+                        "本地 OCR 服务无响应（{}）：{e}。请确认本机 OCR 服务已启动；覆盖层保留上一帧译文，服务恢复后自动继续。",
                         cfg.ocr_url
                     );
                 });
-                let _ = send_overlay(&shared, OverlayMsg::Hide);
-                shared.frame.lock().unwrap().clear();
                 dirty = true;
                 last_change = Instant::now();
                 continue;
@@ -248,7 +338,7 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
         };
         let paras = group_paragraphs(blocks);
         if paras.is_empty() {
-            let _ = send_overlay(&shared, OverlayMsg::Hide);
+            let _ = send_overlay_msg(&shared, OverlayMsg::Hide);
             shared.frame.lock().unwrap().clear();
             last_keys.clear();
             prev_tail.clear();
@@ -274,14 +364,14 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
                 p.text
             );
             let (dst, from_cache, ms) = if let Some(c) = cache.get(&key) {
-                (c.clone(), true, 0u64)
+                (c, true, 0u64)
             } else {
                 let t0 = Instant::now();
                 match request_translation(&shared, &p.text, &history, cfg.max_tokens) {
                     Ok(t) => {
                         let elapsed = t0.elapsed().as_millis() as u64;
                         translate_total += elapsed;
-                        cache_put(&mut cache, &mut cache_order, key.clone(), t.clone());
+                        cache.put(key.clone(), t.clone());
                         (t, false, elapsed)
                     }
                     Err(e) => {
@@ -362,7 +452,7 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
                 min_font: cfg.overlay_min_font,
                 opacity: cfg.overlay_opacity / 100.0,
             };
-            let _ = send_overlay(
+            let _ = send_overlay_msg(
                 &shared,
                 OverlayMsg::Render {
                     region: reg,
@@ -376,12 +466,14 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<PipeMsg>) {
                     h.push(e);
                 }
                 let len = h.len();
-                if len > 10000 {
-                    h.drain(0..len - 10000);
+                if len > HISTORY_CAP {
+                    h.drain(0..len - HISTORY_CAP);
                 }
+                drop(h);
+                shared.bump_history_rev();
             }
         } else {
-            let _ = send_overlay(&shared, OverlayMsg::Hide);
+            let _ = send_overlay_msg(&shared, OverlayMsg::Hide);
         }
         *shared.frame.lock().unwrap() = views;
         last_keys = cycle_keys;
@@ -408,7 +500,7 @@ fn stop_running(
     prev_small.clear();
     last_keys.clear();
     prev_tail.clear();
-    let _ = send_overlay(shared, OverlayMsg::Hide);
+    let _ = send_overlay_msg(shared, OverlayMsg::Hide);
     shared.frame.lock().unwrap().clear();
     shared.set_status(|s| {
         s.pipeline = "idle".into();
@@ -603,5 +695,28 @@ mod tests {
     fn removes_spaces_between_kana() {
         assert_eq!(clean_line(" 今日は いい 天気 "), "今日はいい天気");
         assert_eq!(clean_line("Hello World"), "Hello World");
+    }
+
+    #[test]
+    fn lru_evicts_least_recently_used_and_refreshes_on_hit() {
+        let mut lru = Lru::new();
+        for i in 0..CACHE_CAP {
+            lru.put(format!("k{i}"), format!("v{i}"));
+        }
+        assert_eq!(lru.len(), CACHE_CAP);
+        // 命中 k0 → k0 变为最新；再插入一个新键应淘汰 k1（不再是 k0）
+        assert_eq!(lru.get("k0").as_deref(), Some("v0"));
+        lru.put("new".into(), "vnew".into());
+        assert_eq!(lru.len(), CACHE_CAP);
+        assert!(lru.get("k0").is_some(), "hit must refresh k0");
+        assert!(lru.get("k1").is_none(), "k1 is now the least recently used");
+        assert!(lru.get("new").is_some());
+        // 命中不会改变大小；重复 put 既有键不增长
+        lru.put("new".into(), "vnew2".into());
+        assert_eq!(lru.len(), CACHE_CAP);
+        assert_eq!(lru.get("new").as_deref(), Some("vnew2"));
+        lru.clear();
+        assert_eq!(lru.len(), 0);
+        assert!(lru.get("new").is_none());
     }
 }

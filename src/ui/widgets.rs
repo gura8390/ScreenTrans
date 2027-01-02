@@ -35,12 +35,23 @@ pub fn surface_card<R>(
     m: DensityMetrics,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
+    // 同列纵向卡片严格等宽齐平：在 Frame::show 之前按父级可用宽度扣除左右内边距算出内容宽度，
+    // 进入 Frame::show 与 ui.vertical 后同时 set_width + set_max_width（不只 set_min_width），
+    // 长文本在 inner_w 内自动折行、不撑破右边框，上下卡片的左右竖线完全对齐。
+    let inner_w = (ui.available_width() - f32::from(m.card_pad) * 2.0).max(0.0);
     egui::Frame::new()
         .fill(p.bg_surface)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(egui::Margin::same(m.card_pad))
-        .show(ui, |ui| ui.vertical(add_contents).inner)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                add_contents(ui)
+            })
+            .inner
+        })
 }
 
 /// 精确视觉居中按钮（带五态、2px 键盘焦点外描边、AccessKit 中文无障碍名称）
@@ -1369,15 +1380,17 @@ pub fn styled_slider(
     };
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width.max(120.0), height), sense);
 
-    let rail_left = rect.left() + thumb_r + 2.0;
-    let rail_right = (rect.right() - thumb_r - 2.0).max(rail_left + 1.0);
-    let rail_w = rail_right - rail_left;
+    // 轨道左端直接从控件列左基准线起画；滑钮中心在 [rect.left()+r, rect.right()-r] 内移动
+    let rail_left = rect.left();
+    let rail_right = rect.right();
 
     if enabled
         && (response.dragged() || response.clicked())
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let t = ((pos.x - rail_left) / rail_w).clamp(0.0, 1.0);
+        let inner_l = rail_left + thumb_r;
+        let inner_r = (rail_right - thumb_r).max(inner_l + 1.0);
+        let t = ((pos.x - inner_l) / (inner_r - inner_l)).clamp(0.0, 1.0);
         let raw = min + t * (max - min);
         let snapped = if step > 0.0 {
             ((raw - min) / step).round() * step + min
@@ -1415,7 +1428,9 @@ pub fn styled_slider(
     if ui.is_rect_visible(rect) {
         let t = ((*value - min) / (max - min).max(f32::EPSILON)).clamp(0.0, 1.0);
         let cy = rect.center().y;
-        let thumb_x = rail_left + t * rail_w;
+        let inner_l = rail_left + thumb_r;
+        let inner_r = (rail_right - thumb_r).max(inner_l + 1.0);
+        let thumb_x = inner_l + t * (inner_r - inner_l);
         let rail_h = 6.0;
         let rail_rect = egui::Rect::from_min_max(
             egui::pos2(rail_left, cy - rail_h * 0.5),
@@ -1799,8 +1814,8 @@ pub fn centered_modal(
             }
         });
 
-    let clamped_w = target_w.min((screen.width() - 48.0).max(320.0));
-    let clamped_h = target_h.min((screen.height() - 48.0).max(180.0));
+    let clamped_w = target_w.min(720.0).min((screen.width() - 48.0).max(240.0));
+    let clamped_h = target_h.min(620.0).min((screen.height() - 48.0).max(180.0));
     let cur_w = (clamped_w * scale).round();
     let cur_h = (clamped_h * scale).round();
     let modal_rect = egui::Rect::from_center_size(screen.center(), Vec2::new(cur_w, cur_h));
@@ -1852,7 +1867,7 @@ pub fn centered_modal(
                             p,
                             m,
                             "关闭",
-                            ButtonKind::Ghost,
+                            ButtonKind::Secondary,
                             true,
                             false,
                         );

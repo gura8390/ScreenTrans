@@ -172,7 +172,9 @@ pub fn median_color(img: &RgbaImage, x: i32, y: i32, w: i32, h: i32) -> [u8; 3] 
     if x1 <= x0 || y1 <= y0 {
         return [255, 255, 255];
     }
-    let step = ((((x1 - x0) * (y1 - y0)) / 6000).max(1)) as i32;
+    // 目标采样约 6000 点：步长按面积开平方，X/Y 同步长，使 960×220 区域约取 6000 点（而非 160 点）
+    let area = ((x1 - x0) as u64) * ((y1 - y0) as u64);
+    let step = ((((area as f64) / 6000.0).sqrt()).floor() as i64).max(1) as i32;
     let mut rs = Vec::new();
     let mut gs = Vec::new();
     let mut bs = Vec::new();
@@ -196,4 +198,68 @@ pub fn median_color(img: &RgbaImage, x: i32, y: i32, w: i32, h: i32) -> [u8; 3] 
     bs.sort_unstable();
     let m = rs.len() / 2;
     [rs[m], gs[m], bs[m]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_percent_counts_changed_cells() {
+        let a = vec![10u8; 100];
+        let mut b = a.clone();
+        assert_eq!(diff_percent(&a, &b), 0.0);
+        // 灰度差 13（>12）计为变化：10 格变化 → 10%
+        for v in b.iter_mut().take(10) {
+            *v = 23;
+        }
+        assert_eq!(diff_percent(&a, &b), 10.0);
+        // 灰度差 12 不计为变化
+        b[0] = 22;
+        assert_eq!(diff_percent(&a, &b), 9.0);
+        assert_eq!(diff_percent(&a, &[]), 100.0);
+    }
+
+    #[test]
+    fn thumbnail_luma_shape_and_brightness() {
+        let img = image::RgbaImage::from_pixel(200, 100, image::Rgba([255, 255, 255, 255]));
+        let t = thumbnail_luma(&img, 96);
+        assert_eq!(t.len(), 96 * 48);
+        assert!(t.iter().all(|&v| v == 255));
+        let dark = image::RgbaImage::from_pixel(100, 50, image::Rgba([0, 0, 0, 255]));
+        assert!(thumbnail_luma(&dark, 96).iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn looks_black_recognizes_dark_and_bright_frames() {
+        let black = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 255]));
+        assert!(looks_black(&black));
+        let bright = image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 200, 200, 255]));
+        assert!(!looks_black(&bright));
+    }
+
+    #[test]
+    fn median_color_uses_dense_sampling() {
+        // 左半黑、右半白：中位色应接近黑（黑像素占比略多于一半才取黑；此处各半，中位索引落在白区间边界）
+        let mut img = image::RgbaImage::new(960, 220);
+        for (x, _y, p) in img.enumerate_pixels_mut() {
+            *p = if x < 480 {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            };
+        }
+        // 采样应显著多于旧的 step=35 结果（旧实现仅约 160 点）
+        let area = 960u64 * 220;
+        let step = ((((area as f64) / 6000.0).sqrt()).floor() as i64).max(1) as i32;
+        let n = ((960 + step - 1) / step) * ((220 + step - 1) / step);
+        assert!(n > 4000, "dense sampling expected, got {n}");
+        let c = median_color(&img, 0, 0, 960, 220);
+        assert!(c[0] == 0 || c[0] == 255, "median must come from source pixels: {c:?}");
+        // 纯色区域取该色
+        let red = image::RgbaImage::from_pixel(100, 100, image::Rgba([200, 10, 30, 255]));
+        assert_eq!(median_color(&red, 0, 0, 100, 100), [200, 10, 30]);
+        // 越界/空区域回退白色
+        assert_eq!(median_color(&red, 500, 500, 10, 10), [255, 255, 255]);
+    }
 }

@@ -217,6 +217,26 @@ fn call_tool(
     let res = rx
         .recv_timeout(Duration::from_secs(60))
         .map_err(|_| "界面未响应".to_string())?;
+    // translation_start 的 OCR 探测与启动在流水线线程完成：在 MCP 线程等待最终状态，
+    // 失败时如实返回错误（isError: true），成功时返回 pipeline=running。
+    if name == "translation_start" {
+        let mut val = res?;
+        let deadline = std::time::Instant::now() + Duration::from_millis(4500);
+        loop {
+            let st = shared.status_snapshot();
+            if st.pipeline != "starting" || std::time::Instant::now() >= deadline {
+                if st.pipeline != "running" && !st.pipeline_error.is_empty() {
+                    return Err(st.pipeline_error);
+                }
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("pipeline".into(), serde_json::Value::String(st.pipeline.clone()));
+                    obj.insert("pipeline_error".into(), serde_json::Value::String(st.pipeline_error.clone()));
+                }
+                return Ok(val);
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
     res
 }
 

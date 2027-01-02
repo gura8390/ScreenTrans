@@ -11,17 +11,22 @@ use crate::config::{self, Config, apply_patch};
 use crate::mcp::{self, McpHandle};
 use crate::model::{self, ModelMsg, MODEL_NAME, MODEL_VARIANT};
 use crate::ocrclient;
+use crate::overlay;
 use crate::pipeline::PipeMsg;
 use crate::selector;
 use crate::shared::{AppCommand, HistoryEntry, Region, Shared, Status, UiEvent};
 use crate::tray::{self, TrayHandle};
 use crate::ui::theme::{self, AccentPreset, DensityMode, FontChoice, Palette, ThemeMode};
 use crate::ui::widgets::{self, ButtonKind, StatusKind};
+use crate::winutil;
 use crate::winutil::now_local_compact;
 
 const PAGES: [&str; 3] = ["实时翻译", "译文记录", "使用说明"];
 const PAGES_SHORT: [&str; 3] = ["翻译", "记录", "说明"];
 const SETTINGS_TABS: [&str; 5] = ["通用", "模型", "识别", "覆盖层", "本地服务"];
+/// 设置表单右侧控件列统一宽度（所有控件行共享同一条左基准线）
+/// 设置表单右侧控件列统一预留宽度（含拨动开关 / 输入框 / 滑块 / 下拉框；全部控件列内左对齐）
+const SETTING_CONTROL_W: f32 = 240.0;
 
 fn parse_theme(s: &str) -> ThemeMode {
     match s {
@@ -87,7 +92,7 @@ pub struct ScreenTransApp {
     notice: Option<String>,
     export_msg: String,
     history_view: Vec<HistoryEntry>,
-    history_len_seen: usize,
+    history_rev_seen: u64,
     model_thread: Option<std::thread::JoinHandle<()>>,
     pipe_thread: Option<std::thread::JoinHandle<()>>,
     overlay_thread: Option<std::thread::JoinHandle<()>>,
@@ -95,7 +100,18 @@ pub struct ScreenTransApp {
     force_hide_first_frame: bool,
     pending_trim: bool,
     idle_unloading: bool,
-    _mutex_keepalive: usize,
+    /// MCP 端口输入缓冲：允许退格/中间态，仅在合法时写入配置
+    mcp_port_text: String,
+    /// OCR 地址输入缓冲：允许清空重输，失焦时校验并回退
+    ocr_url_text: String,
+    /// 切页动画：来源页、开始时间（指示条 140ms；内容方向性微滑 + 淡入 150ms）
+    page_anim_from: usize,
+    page_anim_at: Option<Instant>,
+    nav_ind_from: f32,
+    nav_indicator_y: f32,
+    nav_centers: [f32; 3],
+    /// 窗口位置记忆是否已应用
+    placement_applied: bool,
 }
 
 impl ScreenTransApp {
@@ -204,7 +220,7 @@ impl ScreenTransApp {
             notice,
             export_msg: String::new(),
             history_view: Vec::new(),
-            history_len_seen: 0,
+            history_rev_seen: u64::MAX,
             model_thread: Some(model_thread),
             pipe_thread: Some(pipe_thread),
             overlay_thread: Some(overlay_thread),
@@ -212,19 +228,126 @@ impl ScreenTransApp {
             force_hide_first_frame: startup_minimized,
             pending_trim: startup_minimized,
             idle_unloading: false,
-            _mutex_keepalive: 0,
+            mcp_port_text: String::new(),
+            ocr_url_text: String::new(),
+            page_anim_from: 0,
+            page_anim_at: None,
+            nav_ind_from: 0.0,
+            nav_indicator_y: 0.0,
+            nav_centers: [0.0; 3],
+            placement_applied: false,
         };
         // 自启动开关以系统真实状态为准
         app.cfg.autostart = autostart::is_enabled();
         *app.shared.config.lock().unwrap() = app.cfg.clone();
+        app.mcp_port_text = app.cfg.mcp_port.to_string();
+        app.ocr_url_text = app.cfg.ocr_url.clone();
         app.mcp_restart_pending = true;
         app.flush_mcp_restart();
+        app.apply_window_placement();
         app
     }
 
     fn touch_cfg(&mut self) {
         self.cfg_dirty = true;
         self.cfg_last_change = Instant::now();
+    }
+
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        self.settings_open = true;
+        self.settings_opened_at = Some(Instant::now());
+        self.mcp_port_text = self.cfg.mcp_port.to_string();
+        self.ocr_url_text = self.cfg.ocr_url.clone();
+    }
+
+    fn switch_page(&mut self, i: usize) {
+        if i == self.page {
+            return;
+        }
+        self.page_anim_from = self.page;
+        self.nav_ind_from = if self.nav_indicator_y > 0.0 {
+            self.nav_indicator_y
+        } else {
+            self.nav_centers[i]
+        };
+        self.page = i;
+        self.page_anim_at = Some(Instant::now());
+    }
+
+    /// 切页动画当前状态：(纵向偏移 px, 内容不透明度, 缓出进度 0..=1)
+    fn page_anim_state(&self) -> (f32, f32, f32) {
+        let Some(t0) = self.page_anim_at else {
+            return (0.0, 1.0, 1.0);
+        };
+        let dur = theme::motion_duration(150).as_secs_f32();
+        let t = if dur <= 0.0 {
+            1.0
+        } else {
+            (t0.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0)
+        };
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let dir = if self.page > self.page_anim_from { 1.0 } else { -1.0 };
+        ((1.0 - ease) * dir * 14.0, ease, t)
+    }
+
+    /// 应用保存的窗口位置/尺寸：校验原显示器仍在拓扑中且可见交集 ≥ 160×90，否则在主屏工作区居中。
+    fn apply_window_placement(&mut self) {
+        if self.placement_applied || self.applied_hwnd == 0 {
+            return;
+        }
+        self.placement_applied = true;
+        let hwnd = self.applied_hwnd;
+        let saved = match (
+            self.cfg.window_x,
+            self.cfg.window_y,
+            self.cfg.window_w,
+            self.cfg.window_h,
+        ) {
+            (Some(x), Some(y), Some(w), Some(h)) => {
+                winutil::validated_window_rect(x, y, w, h, self.cfg.window_monitor.as_deref())
+            }
+            _ => None,
+        };
+        if let Some((x, y, w, h)) = saved {
+            winutil::set_window_rect(hwnd, x, y, w, h);
+            return;
+        }
+        // 无有效旧坐标：保持当前尺寸（或默认 1000×680），在主显示器工作区居中
+        let (pl, pt, pr, pb) = winutil::primary_work();
+        let (ww, wh) = winutil::window_rect(hwnd)
+            .map(|(l, t, r, b)| (r - l, b - t))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or((1000, 680));
+        let w = ww.min(pr - pl);
+        let h = wh.min(pb - pt);
+        let x = pl + ((pr - pl) - w) / 2;
+        let y = pt + ((pb - pt) - h) / 2;
+        winutil::set_window_rect(hwnd, x, y, w, h);
+    }
+
+    /// 退出时记录窗口位置/尺寸与所在显示器（最小化状态不记录）。
+    fn save_window_placement(&mut self) {
+        let hwnd = self.applied_hwnd;
+        if hwnd == 0 || winutil::window_is_minimized(hwnd) {
+            return;
+        }
+        let Some((l, t, r, b)) = winutil::window_rect(hwnd) else {
+            return;
+        };
+        let w = r - l;
+        let h = b - t;
+        if w < 200 || h < 150 {
+            return;
+        }
+        self.cfg.window_x = Some(l);
+        self.cfg.window_y = Some(t);
+        self.cfg.window_w = Some(w);
+        self.cfg.window_h = Some(h);
+        if let Some(m) = winutil::monitor_work_for_window(hwnd) {
+            self.cfg.window_monitor = Some(m.device);
+        }
     }
 
     fn ensure_theme(
@@ -312,47 +435,38 @@ impl ScreenTransApp {
         self.shared.set_status(|s| s.model_notice.clear());
     }
 
-    fn do_start_translation(&mut self) {
+    /// 启动翻译：只做本地状态检查并投递指令（真正的 OCR 探测在工作线程完成，不阻塞 UI）。
+    fn do_start_translation(&mut self) -> Result<(), String> {
         let st = self.shared.status_snapshot();
         if st.model_phase != "ready" {
-            self.shared.set_status(|s| s.pipeline_error = "模型未就绪：请先点击「启动模型」。".into());
-            return;
+            let msg = "模型未就绪：请先点击「启动模型」。".to_string();
+            self.shared.set_status(|s| s.pipeline_error = msg.clone());
+            return Err(msg);
         }
-        if st.pipeline == "running" {
-            return;
+        if st.pipeline == "running" || st.pipeline == "starting" {
+            return Ok(());
         }
         let Some(region) = st.region else {
-            self.shared.set_status(|s| s.pipeline_error = "尚未选择翻译区域：请先点击「选择区域」。".into());
-            return;
+            let msg = "尚未选择翻译区域：请先点击「选择区域」。".to_string();
+            self.shared.set_status(|s| s.pipeline_error = msg.clone());
+            return Err(msg);
         };
         if st.selecting {
-            return;
+            return Err("正在选择区域，请先完成或取消选区。".into());
         }
-        match self.probe_ocr() {
-            Ok(_) => {
-                let tx = self.shared.pipe_tx.lock().unwrap().clone();
-                if let Some(tx) = tx {
-                    self.shared.touch_activity();
-                    self.idle_unloading = false;
-                    let _ = tx.send(PipeMsg::Start {
-                        region,
-                        cfg: self.cfg.clone(),
-                    });
-                    self.shared.set_status(|s| {
-                        s.pipeline = "running".into();
-                        s.pipeline_error.clear();
-                    });
-                }
-            }
-            Err(e) => {
-                self.shared.set_status(|s| {
-                    s.pipeline_error = format!(
-                        "未检测到本地 OCR 服务（{}）：{e}。请先手动启动本机 OCR 的本地服务（例如在 OCR 目录运行 OCR.exe --serve --port 1225），本程序不会代为启动。",
-                        self.cfg.ocr_url
-                    );
-                });
-            }
-        }
+        self.shared.touch_activity();
+        self.idle_unloading = false;
+        let tx = self.shared.pipe_tx.lock().unwrap().clone();
+        let Some(tx) = tx else {
+            return Err("翻译线程未就绪".into());
+        };
+        tx.send(PipeMsg::Start { region })
+            .map_err(|_| "翻译线程已退出".to_string())?;
+        self.shared.set_status(|s| {
+            s.pipeline = "starting".into();
+            s.pipeline_error.clear();
+        });
+        Ok(())
     }
 
     fn do_stop_translation(&mut self) {
@@ -366,52 +480,6 @@ impl ScreenTransApp {
         if let Some(mtx) = mtx {
             let _ = mtx.send(ModelMsg::Trim);
         }
-    }
-
-    fn probe_ocr(&self) -> Result<u128, String> {
-        let res = ocrclient::probe(&self.cfg.ocr_url, Duration::from_millis(1200));
-        match &res {
-            Ok(_) => self.shared.set_status(|s| {
-                s.ocr_online = true;
-                s.ocr_checked = true;
-                s.ocr_message.clear();
-            }),
-            Err(e) => self.shared.set_status(|s| {
-                s.ocr_online = false;
-                s.ocr_checked = true;
-                s.ocr_message = e.clone();
-            }),
-        }
-        res
-    }
-
-    fn do_ocr_current(&self) -> Result<Value, String> {
-        let st = self.shared.status_snapshot();
-        let region = st.region.ok_or_else(|| "尚未设置翻译区域".to_string())?;
-        let img = capture::capture_region(region.x, region.y, region.w, region.h)
-            .map_err(|e| format!("截图失败：{e}"))?;
-        let png = capture::encode_png(&img)?;
-        let lines = ocrclient::recognize(
-            &self.cfg.ocr_url,
-            &png,
-            &self.cfg.ocr_language,
-            self.cfg.ocr_cls,
-            self.cfg.ocr_side_limit,
-        )?;
-        let arr: Vec<Value> = lines
-            .iter()
-            .map(|l| {
-                json!({
-                    "text": l.text,
-                    "score": l.score,
-                    "x": l.left,
-                    "y": l.top,
-                    "w": l.right - l.left,
-                    "h": l.bottom - l.top,
-                })
-            })
-            .collect();
-        Ok(json!({ "region": region, "lines": arr }))
     }
 
     fn status_json(&self) -> Value {
@@ -463,7 +531,7 @@ impl ScreenTransApp {
                 Ok(self.status_json())
             }
             "region_select" => {
-                selector::start_selection(self.shared.clone());
+                selector::start_selection(self.shared.clone())?;
                 Ok(json!({"selecting": true}))
             }
             "region_set" => {
@@ -497,7 +565,7 @@ impl ScreenTransApp {
                 Ok(json!({"region": null}))
             }
             "translation_start" => {
-                self.do_start_translation();
+                self.do_start_translation()?;
                 Ok(self.status_json())
             }
             "translation_stop" => {
@@ -520,11 +588,11 @@ impl ScreenTransApp {
                 let st = self.shared.status_snapshot();
                 Ok(json!({"region": st.region, "pipeline": st.pipeline, "paragraphs": f}))
             }
-            "ocr_probe" => match self.probe_ocr() {
+            "ocr_probe" => match probe_ocr_shared(&self.shared, &self.cfg) {
                 Ok(ms) => Ok(json!({"online": true, "latency_ms": ms})),
                 Err(e) => Ok(json!({"online": false, "message": e})),
             },
-            "ocr_current" => self.do_ocr_current(),
+            "ocr_current" => ocr_current_result(&self.shared, &self.cfg),
             "get_config" => Ok(serde_json::to_value(&self.cfg).map_err(|e| e.to_string())?),
             "update_config" => {
                 let patch = args.get("patch").cloned().unwrap_or_else(|| args.clone());
@@ -544,6 +612,8 @@ impl ScreenTransApp {
                 }
                 self.save_error.clear();
                 *self.shared.config.lock().unwrap() = self.cfg.clone();
+                self.mcp_port_text = self.cfg.mcp_port.to_string();
+                self.ocr_url_text = self.cfg.ocr_url.clone();
                 if Some((self.cfg.mcp_enabled, self.cfg.mcp_port)) != self.mcp_active {
                     self.mcp_restart_pending = true;
                 }
@@ -607,6 +677,8 @@ impl ScreenTransApp {
             self.save_error.clear();
         }
         *self.shared.config.lock().unwrap() = self.cfg.clone();
+        self.mcp_port_text = self.cfg.mcp_port.to_string();
+        self.ocr_url_text = self.cfg.ocr_url.clone();
         if Some((self.cfg.mcp_enabled, self.cfg.mcp_port)) != self.mcp_active {
             self.mcp_restart_pending = true;
         }
@@ -641,12 +713,12 @@ impl ScreenTransApp {
             return;
         }
         self.shutdown_done = true;
+        // 退出时记录窗口位置/尺寸/所在显示器（最小化状态不记录）
+        self.save_window_placement();
         if let Some(tx) = self.shared.pipe_tx.lock().unwrap().clone() {
             let _ = tx.send(PipeMsg::Shutdown);
         }
-        if let Some(tx) = self.shared.overlay_tx.lock().unwrap().clone() {
-            let _ = tx.send(crate::overlay::OverlayMsg::Shutdown);
-        }
+        let _ = overlay::send_overlay_msg(&self.shared, overlay::OverlayMsg::Shutdown);
         if let Some(tx) = self.shared.model_tx.lock().unwrap().clone() {
             let _ = tx.send(ModelMsg::Shutdown);
         }
@@ -697,6 +769,8 @@ impl ScreenTransApp {
         // 退出时确保配置落盘
         if self.cfg_dirty {
             self.commit_config();
+        } else if let Err(e) = self.cfg.save() {
+            self.save_error = format!("保存配置失败：{e}");
         }
     }
 
@@ -707,8 +781,7 @@ impl ScreenTransApp {
                 UiEvent::TrayOpenMain => self.show_main(ctx),
                 UiEvent::TrayOpenSettings => {
                     self.show_main(ctx);
-                    self.settings_open = true;
-                    self.settings_opened_at = Some(Instant::now());
+                    self.open_settings(ctx);
                 }
                 UiEvent::TrayExit => {
                     self.request_exit(ctx);
@@ -718,6 +791,27 @@ impl ScreenTransApp {
         let cmds: Vec<AppCommand> = self.app_rx.try_iter().collect();
         let had_cmds = !cmds.is_empty();
         for cmd in cmds {
+            // 阻塞型网络/OCR 工具交给独立线程执行并向 MCP 线程回包，UI 线程不阻塞
+            if cmd.tool == "ocr_current" || cmd.tool == "ocr_probe" {
+                let sh = self.shared.clone();
+                let cfg = self.cfg.clone();
+                let tool = cmd.tool.clone();
+                let reply = cmd.reply;
+                let _ = std::thread::Builder::new()
+                    .name("ocr-tool".into())
+                    .spawn(move || {
+                        let res = if tool == "ocr_current" {
+                            ocr_current_result(&sh, &cfg)
+                        } else {
+                            match probe_ocr_shared(&sh, &cfg) {
+                                Ok(ms) => Ok(json!({"online": true, "latency_ms": ms})),
+                                Err(e) => Ok(json!({"online": false, "message": e})),
+                            }
+                        };
+                        let _ = reply.send(res);
+                    });
+                continue;
+            }
             let res = self.handle_command(ctx, &cmd.tool, &cmd.args);
             let _ = cmd.reply.send(res);
             self.flush_mcp_restart();
@@ -741,6 +835,9 @@ impl eframe::App for ScreenTransApp {
             parse_font(&self.cfg.font),
         );
         self.ensure_theme(ctx, &mut p, &mut m);
+        if !self.placement_applied {
+            self.apply_window_placement();
+        }
 
         if let Some(t) = self.exit_deferred {
             if t.elapsed() >= Duration::from_millis(150) {
@@ -750,6 +847,16 @@ impl eframe::App for ScreenTransApp {
                 ctx.request_repaint_after(Duration::from_millis(150) - t.elapsed());
             }
         }
+        // 切页动画收尾：150ms 内容微滑/淡入（指示条 140ms 同帧驱动）；动画结束立即停止重绘
+        if let Some(t0) = self.page_anim_at {
+            let dur = theme::motion_duration(150).as_millis().max(1) as u64;
+            if t0.elapsed().as_millis() as u64 >= dur {
+                self.page_anim_at = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        let (anim_off, anim_alpha, _anim_t) = self.page_anim_state();
 
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.cfg.close_to_tray && !self.exit_requested {
@@ -759,20 +866,22 @@ impl eframe::App for ScreenTransApp {
             }
         }
         if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Comma)) {
-            self.settings_open = true;
-            self.settings_opened_at = Some(Instant::now());
+            self.open_settings(ctx);
         }
         if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Q)) {
             self.exit_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        // 同步历史缓存（按长度刷新）
+        // 同步历史缓存（按版本号刷新：达到 10000 条上限后列表仍会更新）
         {
-            let hist = self.shared.history.lock().unwrap();
-            if hist.len() != self.history_len_seen {
-                self.history_view = hist.clone();
-                self.history_len_seen = hist.len();
+            let rev = self
+                .shared
+                .history_rev
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if rev != self.history_rev_seen {
+                self.history_view = self.shared.history.lock().unwrap().clone();
+                self.history_rev_seen = rev;
             }
         }
 
@@ -807,37 +916,81 @@ impl eframe::App for ScreenTransApp {
         }
 
         let logical_w = ctx.content_rect().width();
-        let compact = logical_w < 980.0 || self.cfg.sidebar == "compact";
-        let sidebar_w = if compact { 84.0 } else { 192.0 };
-
-        egui::SidePanel::left("sidebar")
-            .exact_width(sidebar_w)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_surface)
-                    .inner_margin(egui::Margin::symmetric(if compact { 6 } else { 12 }, 16)),
-            )
-            .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    if compact {
-                        ui.add(egui::Label::new(RichText::new("实译").size(m.h2_size).color(p.text_primary)).selectable(false));
+        // 窄窗（< 980 pt）自动折叠为 84 pt；侧栏用户选择完整时固定 192 pt 默认并可拖动 76..=280 pt
+        let auto_compact = logical_w < 980.0;
+        let compact_fixed = auto_compact || self.cfg.sidebar == "compact";
+        let mut panel = egui::SidePanel::left("sidebar").frame(
+            egui::Frame::new()
+                .fill(p.bg_canvas)
+                .inner_margin(egui::Margin::symmetric(if compact_fixed { 6 } else { 12 }, 16)),
+        );
+        if compact_fixed {
+            panel = panel.exact_width(84.0).resizable(false);
+        } else {
+            panel = panel
+                .default_width(192.0)
+                .width_range(76.0..=280.0)
+                .resizable(true);
+        }
+        let nav_anim_on = self.page_anim_at.is_some();
+        let mut switch_to: Option<usize> = None;
+        panel.show(ctx, |ui| {
+            ui.vertical(|ui| {
+                let panel_w = ui.available_width() + if compact_fixed { 12.0 } else { 24.0 };
+                let abbreviate = compact_fixed || panel_w < 132.0;
+                if abbreviate {
+                    ui.add(egui::Label::new(RichText::new("实译").size(m.h2_size).color(p.text_primary)).selectable(false));
+                } else {
+                    ui.add(egui::Label::new(RichText::new("屏幕实译").size(m.h2_size).color(p.text_primary)).selectable(false));
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(RichText::new("日文 → 中文").size(m.caption_size).color(p.text_muted)).selectable(false));
+                }
+                ui.add_space(14.0);
+                let mut centers = [0.0f32; 3];
+                for i in 0..PAGES.len() {
+                    let label = if abbreviate { PAGES_SHORT[i] } else { PAGES[i] };
+                    let r = widgets::nav_item(ui, p, m, label, PAGES[i], self.page == i, abbreviate, false);
+                    centers[i] = r.rect.center().y;
+                    if r.clicked() {
+                        switch_to = Some(i);
+                    }
+                    ui.add_space(2.0);
+                }
+                // 左侧 3px 强调色选中指示条：沿导航项纵向平滑跟滑（140ms，ease-out cubic）
+                let to = centers.get(self.page).copied().unwrap_or(0.0);
+                let y = if let Some(t0) = self.page_anim_at {
+                    let dur = theme::motion_duration(140).as_secs_f32();
+                    let t = if dur <= 0.0 {
+                        1.0
                     } else {
-                        ui.add(egui::Label::new(RichText::new("屏幕实译").size(m.h2_size).color(p.text_primary)).selectable(false));
-                        ui.add_space(2.0);
-                        ui.add(egui::Label::new(RichText::new("日文 → 中文").size(m.caption_size).color(p.text_muted)).selectable(false));
-                    }
-                    ui.add_space(14.0);
-                    for i in 0..PAGES.len() {
-                        let label = if compact { PAGES_SHORT[i] } else { PAGES[i] };
-                        let r = widgets::nav_item(ui, p, m, label, PAGES[i], self.page == i, compact, true);
-                        if r.clicked() {
-                            self.page = i;
-                        }
-                        ui.add_space(2.0);
-                    }
-                });
+                        (t0.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0)
+                    };
+                    let ease = 1.0 - (1.0 - t).powi(3);
+                    egui::lerp(self.nav_ind_from..=to, ease)
+                } else {
+                    to
+                };
+                self.nav_indicator_y = y;
+                self.nav_centers = centers;
+                let ind_x = ui.max_rect().left() + 4.0;
+                let ind_rect = egui::Rect::from_min_size(
+                    egui::pos2(ind_x, y - 9.0),
+                    Vec2::new(3.0, 18.0),
+                );
+                ui.painter().rect_filled(
+                    ind_rect,
+                    egui::CornerRadius::ZERO,
+                    p.accent_primary,
+                );
             });
+        });
+        if nav_anim_on {
+            ctx.request_repaint();
+        }
+        if let Some(i) = switch_to {
+            self.switch_page(i);
+            ctx.request_repaint();
+        }
 
         egui::TopBottomPanel::top("header")
             .frame(
@@ -848,6 +1001,7 @@ impl eframe::App for ScreenTransApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
+                        ui.multiply_opacity(anim_alpha);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(PAGES[self.page]).size(m.h1_size).color(p.text_primary),
@@ -875,8 +1029,7 @@ impl eframe::App for ScreenTransApp {
                         ui.add_space(8.0);
                         let r2 = widgets::styled_button(ui, p, m, "设置", ButtonKind::Secondary, true, false);
                         if r2.clicked() {
-                            self.settings_open = true;
-                            self.settings_opened_at = Some(Instant::now());
+                            self.open_settings(ctx);
                         }
                     });
                 });
@@ -889,10 +1042,19 @@ impl eframe::App for ScreenTransApp {
                     .inner_margin(egui::Margin::same(m.page_pad)),
             )
             .show(ctx, |ui| {
+                let content_rect = ui.max_rect();
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(content_rect.translate(Vec2::new(0.0, anim_off)))
+                        .layout(Layout::top_down(Align::LEFT)),
+                );
+                child.multiply_opacity(anim_alpha);
+                child.set_width(content_rect.width());
+                child.set_clip_rect(content_rect.intersect(ui.clip_rect()));
                 egui::ScrollArea::vertical()
                     .id_salt(("page_scroll", self.page))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.page {
+                    .show(&mut child, |ui| match self.page {
                         0 => self.page_translate(ui, ctx, p, m, &st, &frame_snapshot),
                         1 => self.page_history(ui, ctx, p, m),
                         _ => self.page_help(ui, p, m),
@@ -902,7 +1064,7 @@ impl eframe::App for ScreenTransApp {
         // 模态弹窗
         if self.settings_open {
             let opened = self.settings_opened_at;
-            let close = widgets::centered_modal(ctx, p, m, "settings", "设置", opened, 736.0, 624.0, |ui| {
+            let close = widgets::centered_modal(ctx, p, m, "settings", "设置", opened, 720.0, 620.0, |ui| {
                 self.settings_body(ui, ctx, p, m);
             });
             if close {
@@ -952,15 +1114,25 @@ impl eframe::App for ScreenTransApp {
             }
             if confirm {
                 self.shared.history.lock().unwrap().clear();
+                self.shared.bump_history_rev();
                 self.history_view.clear();
-                self.history_len_seen = 0;
+                self.history_rev_seen = self
+                    .shared
+                    .history_rev
+                    .load(std::sync::atomic::Ordering::SeqCst);
             }
         }
 
         // 配置防抖落盘
-        if self.cfg_dirty && self.cfg_last_change.elapsed() >= Duration::from_millis(350) {
-            self.commit_config();
-            self.flush_mcp_restart();
+        if self.cfg_dirty {
+            let elapsed = self.cfg_last_change.elapsed();
+            if elapsed >= Duration::from_millis(350) {
+                self.commit_config();
+                self.flush_mcp_restart();
+            } else {
+                // 确保防抖到期后有重绘把配置落盘（无后续输入事件也会保存）
+                ctx.request_repaint_after(Duration::from_millis(350) - elapsed);
+            }
         }
         // 本帧绘制结束后收缩工作集（隐藏到托盘 / 停止翻译后的空闲态）
         if self.pending_trim {
@@ -1062,8 +1234,12 @@ impl ScreenTransApp {
         match action {
             Some(0) => self.do_start_model(),
             Some(1) => self.do_stop_model(),
-            Some(10) => selector::start_selection(self.shared.clone()),
-            Some(11) => self.do_start_translation(),
+            Some(10) => {
+                let _ = selector::start_selection(self.shared.clone());
+            }
+            Some(11) => {
+                let _ = self.do_start_translation();
+            }
             Some(12) => self.do_stop_translation(),
             _ => {}
         }
@@ -1105,12 +1281,37 @@ impl ScreenTransApp {
         } else {
             ("未显示", p.text_muted)
         };
+        // 同排三张状态卡严格等高：按最长内容（多行说明换行后的高度）统一测算并应用到三张卡
+        let inner_w = (cw - m.card_pad as f32 * 2.0).max(80.0);
+        let measure_h = |text: &str, size: f32, color: Color32| -> f32 {
+            ui.painter()
+                .layout(
+                    text.to_owned(),
+                    FontId::proportional(size),
+                    color,
+                    inner_w.max(1.0),
+                )
+                .size()
+                .y
+        };
+        let mut card_h: f32 = 0.0;
+        for (title, value, sub) in [
+            ("翻译模型", model_value, model_sub.as_str()),
+            ("本地 OCR", ocr_value, ocr_sub.as_str()),
+            ("覆盖层", ov_value, "点击穿透 · 不修改原程序"),
+        ] {
+            let th = measure_h(title, m.caption_size, p.text_muted);
+            let vh = measure_h(value, m.h3_size, p.text_primary);
+            let sh = measure_h(sub, m.caption_size, p.text_secondary);
+            let hh = th + vh + sh + 8.0 + (m.card_pad as f32) * 2.0 + 2.0;
+            card_h = card_h.max(hh);
+        }
         ui.horizontal_top(|ui| {
-            status_card(ui, p, m, cw, "翻译模型", model_value, model_color, &model_sub);
+            status_card(ui, p, m, cw, card_h, "翻译模型", model_value, model_color, &model_sub);
             ui.add_space(gap);
-            status_card(ui, p, m, cw, "本地 OCR", ocr_value, ocr_color, &ocr_sub);
+            status_card(ui, p, m, cw, card_h, "本地 OCR", ocr_value, ocr_color, &ocr_sub);
             ui.add_space(gap);
-            status_card(ui, p, m, cw, "覆盖层", ov_value, ov_color, "点击穿透 · 不修改原程序");
+            status_card(ui, p, m, cw, card_h, "覆盖层", ov_value, ov_color, "点击穿透 · 不修改原程序");
         });
         ui.add_space(m.section_gap);
 
@@ -1118,23 +1319,14 @@ impl ScreenTransApp {
         widgets::surface_card(ui, p, m, |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new("当前译文（当前画面）").size(m.h3_size).color(p.text_primary)).selectable(false));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let t = if st.last_cycle_ms > 0 {
-                        format!("最近一轮 {} ms（OCR {} ms · 翻译 {} ms）", st.last_cycle_ms, st.ocr_ms, st.translate_ms)
-                    } else {
-                        String::new()
-                    };
-                    ui.add(egui::Label::new(RichText::new(t).size(m.caption_size).color(p.text_muted)).selectable(false));
-                });
             });
             ui.add_space(8.0);
             let avail = ui.available_width();
             let w_seq = 44.0;
             let w_status = 76.0;
-            let w_ms = 72.0;
-            let flex = ((avail - w_seq - w_status - w_ms - 48.0) / 2.0).max(110.0);
-            let widths = [w_seq, flex, flex, w_status, w_ms];
-            table_header(ui, p, m, &["序号", "原文（日文）", "译文（中文）", "状态", "耗时"], &widths);
+            let flex = ((avail - w_seq - w_status - 30.0) / 2.0).max(110.0);
+            let widths = [w_seq, flex, flex, w_status];
+            table_header(ui, p, m, &["序号", "原文（日文）", "译文（中文）", "状态"], &widths);
             if frame.is_empty() {
                 ui.add_space(10.0);
                 ui.add(egui::Label::new(RichText::new("暂无译文。点击「开始翻译」后，识别到的段落会显示在这里。").size(m.secondary_size).color(p.text_muted)).selectable(true));
@@ -1147,12 +1339,11 @@ impl ScreenTransApp {
                         "缓存" => ("缓存", p.text_muted),
                         _ => ("已翻译", p.status_success),
                     };
-                    let cells: [(String, Color32); 5] = [
+                    let cells: [(String, Color32); 4] = [
                         ((i + 1).to_string(), p.text_secondary),
                         (one_line(&para.src), p.text_primary),
                         (one_line(&para.dst), p.text_primary),
                         (sc.to_string(), st_col),
-                        (format!("{} ms", para.ms), p.text_secondary),
                     ];
                     table_row(ui, p, m, &cells, &widths);
                 }
@@ -1291,8 +1482,8 @@ impl ScreenTransApp {
 
     fn settings_body(&mut self, ui: &mut Ui, ctx: &egui::Context, p: Palette, m: theme::DensityMetrics) {
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(132.0, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                ui.set_width(132.0);
+            ui.allocate_ui_with_layout(Vec2::new(120.0, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_width(120.0);
                 for (i, label) in SETTINGS_TABS.iter().enumerate() {
                     let r = widgets::nav_item(ui, p, m, label, label, self.settings_tab == i, false, true);
                     if r.clicked() {
@@ -1301,7 +1492,7 @@ impl ScreenTransApp {
                     ui.add_space(2.0);
                 }
             });
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.allocate_ui_with_layout(Vec2::new((ui.available_width() - 4.0).max(200.0), 0.0), Layout::top_down(Align::LEFT), |ui| {
                 ui.set_width(ui.available_width());
                 match self.settings_tab {
@@ -1316,7 +1507,7 @@ impl ScreenTransApp {
     }
 
     fn settings_general(&mut self, ui: &mut Ui, p: Palette, m: theme::DensityMetrics) {
-        let cw = 272.0;
+        let cw = SETTING_CONTROL_W;
         setting_row(ui, p, m, "界面主题", "浅色 / 深色 / 跟随 Windows 系统", cw, |ui| {
             let mut cur = parse_theme(&self.cfg.theme);
             let opts = vec![
@@ -1367,7 +1558,7 @@ impl ScreenTransApp {
         setting_row(ui, p, m, "界面缩放", "50%–175%，立即生效", cw, |ui| {
             let mut v = self.cfg.ui_scale * 100.0;
             if slider_control(ui, p, m, &mut v, 50.0, 175.0, 5.0, "界面缩放百分比", |x| format!("{x:.0}%"), cw) {
-                self.cfg.ui_scale = (v / 100.0).round() * 1.0;
+                self.cfg.ui_scale = (v.round() / 100.0).clamp(0.5, 1.75);
                 self.touch_cfg();
             }
         });
@@ -1405,7 +1596,7 @@ impl ScreenTransApp {
     }
 
     fn settings_model(&mut self, ui: &mut Ui, p: Palette, m: theme::DensityMetrics) {
-        let cw = 272.0;
+        let cw = SETTING_CONTROL_W;
         ui.add(egui::Label::new(RichText::new(MODEL_NAME).size(m.body_size).color(p.text_primary)).selectable(true));
         ui.add(egui::Label::new(RichText::new(format!("{} · 权重文件 runtime/models/zhiyi-mt-v5-1226-Q4_K_M.gguf（322 MB）", MODEL_VARIANT)).size(m.caption_size).color(p.text_muted)).selectable(true));
         ui.add_space(12.0);
@@ -1443,7 +1634,7 @@ impl ScreenTransApp {
                     format!("{x:.0} 秒")
                 }
             };
-            if slider_control(ui, p, m, &mut v, 0.0, 300.0, 10.0, "空闲自动关闭模型（秒）", fmt, cw) {
+            if slider_control(ui, p, m, &mut v, 0.0, 600.0, 10.0, "空闲自动关闭模型（秒）", fmt, cw) {
                 self.cfg.idle_unload_secs = v.round() as u32;
                 self.touch_cfg();
             }
@@ -1451,12 +1642,28 @@ impl ScreenTransApp {
     }
 
     fn settings_ocr(&mut self, ui: &mut Ui, p: Palette, m: theme::DensityMetrics) {
-        let cw = 272.0;
+        let cw = SETTING_CONTROL_W;
         setting_row(ui, p, m, "OCR 服务地址", "本机 OCR 的本地 HTTP 服务；本程序只探测与调用，不会启动它", cw, |ui| {
-            let changed = text_input(ui, p, m, &mut self.cfg.ocr_url, cw, "http://127.0.0.1:1225");
-            if changed {
-                self.cfg.ocr_url = self.cfg.ocr_url.trim().trim_end_matches('/').to_string();
-                self.touch_cfg();
+            let resp = text_input_resp(ui, p, m, &mut self.ocr_url_text, cw, "http://127.0.0.1:1225");
+            if resp.changed() {
+                let t = self.ocr_url_text.trim().trim_end_matches('/').to_string();
+                if t.starts_with("http://") && t.len() > 7 && t != self.cfg.ocr_url {
+                    self.cfg.ocr_url = t;
+                    self.touch_cfg();
+                }
+            }
+            if resp.lost_focus() {
+                let t = self.ocr_url_text.trim().trim_end_matches('/').to_string();
+                if t.starts_with("http://") && t.len() > 7 {
+                    self.ocr_url_text = t.clone();
+                    if t != self.cfg.ocr_url {
+                        self.cfg.ocr_url = t;
+                        self.touch_cfg();
+                    }
+                } else {
+                    // 清空或非法输入：失焦回退到当前生效地址
+                    self.ocr_url_text = self.cfg.ocr_url.clone();
+                }
             }
         });
         setting_row(ui, p, m, "OCR 语言模型", "日文 Galgame 使用 japan", cw, |ui| {
@@ -1498,7 +1705,7 @@ impl ScreenTransApp {
     }
 
     fn settings_overlay(&mut self, ui: &mut Ui, p: Palette, m: theme::DensityMetrics) {
-        let cw = 272.0;
+        let cw = SETTING_CONTROL_W;
         setting_row(ui, p, m, "背景不透明度", "覆盖原文的底色透明度", cw, |ui| {
             let mut v = self.cfg.overlay_opacity;
             if slider_control(ui, p, m, &mut v, 50.0, 100.0, 5.0, "背景不透明度", |x| format!("{x:.0}%"), cw) {
@@ -1531,20 +1738,45 @@ impl ScreenTransApp {
     }
 
     fn settings_service(&mut self, ui: &mut Ui, ctx: &egui::Context, p: Palette, m: theme::DensityMetrics) {
-        let cw = 272.0;
+        let cw = SETTING_CONTROL_W;
         let mut enabled = self.cfg.mcp_enabled;
         if toggle_row(ui, p, m, "启用 MCP 服务", "在本机 127.0.0.1 上提供 Streamable HTTP MCP 接口", &mut enabled, "启用 MCP 服务") {
             self.cfg.mcp_enabled = enabled;
             self.touch_cfg();
         }
         setting_row(ui, p, m, "MCP 端口", "1024–65535；修改后立即重启 MCP 服务", cw, |ui| {
-            let mut port_text = self.cfg.mcp_port.to_string();
-            if text_input(ui, p, m, &mut port_text, 140.0, "1227") {
-                if let Ok(port) = port_text.trim().parse::<u16>() {
-                    if (1024..=65535).contains(&port) {
+            let resp = text_input_resp(ui, p, m, &mut self.mcp_port_text, 140.0, "1227");
+            if resp.changed() {
+                // 仅允许数字：非数字字符（含粘贴内容）即时剔除，最多 5 位
+                if !self.mcp_port_text.chars().all(|c| c.is_ascii_digit()) {
+                    self.mcp_port_text.retain(|c| c.is_ascii_digit());
+                }
+                if self.mcp_port_text.len() > 5 {
+                    self.mcp_port_text.truncate(5);
+                }
+                if let Ok(port) = self.mcp_port_text.trim().parse::<u16>() {
+                    if (1024..=65535).contains(&port) && port != self.cfg.mcp_port {
                         self.cfg.mcp_port = port;
                         self.touch_cfg();
                     }
+                }
+            }
+            if resp.lost_focus() {
+                match self
+                    .mcp_port_text
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| (1024..=65535).contains(p))
+                {
+                    Some(port) => {
+                        self.mcp_port_text = port.to_string();
+                        if port != self.cfg.mcp_port {
+                            self.cfg.mcp_port = port;
+                            self.touch_cfg();
+                        }
+                    }
+                    None => self.mcp_port_text = self.cfg.mcp_port.to_string(),
                 }
             }
             ui.add_space(6.0);
@@ -1575,10 +1807,25 @@ impl ScreenTransApp {
         ui.add(egui::Label::new(RichText::new(format!("当前接入地址：{addr}")).size(m.secondary_size).color(p.text_secondary)).selectable(true));
         ui.add_space(6.0);
         ui.add(egui::Label::new(RichText::new("客户端配置示例（复制接入信息可得到完整 JSON）：").size(m.caption_size).color(p.text_muted)).selectable(true));
-        ui.add(egui::Label::new(RichText::new("{\"mcpServers\":{\"screentrans\":{\"url\":\"http://127.0.0.1:1227/mcp\"}}}").size(m.caption_size).color(p.text_secondary)).selectable(true));
+        let example_addr = if self.mcp_url.is_empty() {
+            format!("http://127.0.0.1:{}/mcp", self.cfg.mcp_port)
+        } else {
+            self.mcp_url.clone()
+        };
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "{{\"mcpServers\":{{\"screentrans\":{{\"url\":\"{example_addr}\"}}}}}}"
+                ))
+                .size(m.caption_size)
+                .color(p.text_secondary),
+            )
+            .selectable(true),
+        );
     }
 
     fn about_body(&self, ui: &mut Ui, p: Palette, m: theme::DensityMetrics, st: &Status) {
+        let dpi_pct = winutil::window_dpi_percent(self.applied_hwnd);
         let lines: Vec<(String, String)> = vec![
             ("应用".into(), format!("屏幕实译 {}", env!("CARGO_PKG_VERSION"))),
             ("构建".into(), "Rust + egui 0.33.3（Glow）· x64 · AccessKit".into()),
@@ -1605,7 +1852,10 @@ impl ScreenTransApp {
             ),
             (
                 "渲染".into(),
-                format!("OpenGL（Glow）· 界面缩放 {:.0}%", self.cfg.ui_scale * 100.0),
+                format!(
+                    "OpenGL（Glow）· 系统 DPI {dpi_pct}% · 界面缩放 {:.0}%",
+                    self.cfg.ui_scale * 100.0
+                ),
             ),
             ("配置".into(), config::config_path().display().to_string()),
             ("日志".into(), config::log_dir().display().to_string()),
@@ -1625,8 +1875,67 @@ impl ScreenTransApp {
             ui.add_space(7.0);
         }
         ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "诊断：最近一轮 {} ms · OCR {} ms · 翻译 {} ms",
+                    st.last_cycle_ms, st.ocr_ms, st.translate_ms
+                ))
+                .size(m.caption_size)
+                .color(p.text_muted),
+            )
+            .selectable(true),
+        );
+        ui.add_space(4.0);
         ui.add(egui::Label::new(RichText::new("翻译模型：zhiyi-ime-translator-0.5B（Apache-2.0）；llama.cpp（MIT）；本地 OCR 为外部独立程序。").size(m.caption_size).color(p.text_muted)).selectable(true));
     }
+}
+
+fn probe_ocr_shared(shared: &Shared, cfg: &Config) -> Result<u128, String> {
+    let res = ocrclient::probe(&cfg.ocr_url, Duration::from_millis(1200));
+    match &res {
+        Ok(_) => shared.set_status(|s| {
+            s.ocr_online = true;
+            s.ocr_checked = true;
+            s.ocr_message.clear();
+        }),
+        Err(e) => shared.set_status(|s| {
+            s.ocr_online = false;
+            s.ocr_checked = true;
+            s.ocr_message = e.clone();
+        }),
+    }
+    res
+}
+
+/// 对当前选区做一次区域截图 + OCR（供 MCP `ocr_current` 使用；调用方负责放在后台线程，避免阻塞 UI）。
+fn ocr_current_result(shared: &Shared, cfg: &Config) -> Result<Value, String> {
+    let st = shared.status_snapshot();
+    let region = st.region.ok_or_else(|| "尚未设置翻译区域".to_string())?;
+    let img = capture::capture_region(region.x, region.y, region.w, region.h)
+        .map_err(|e| format!("截图失败：{e}"))?;
+    let png = capture::encode_png(&img)?;
+    let lines = ocrclient::recognize(
+        &cfg.ocr_url,
+        &png,
+        &cfg.ocr_language,
+        cfg.ocr_cls,
+        cfg.ocr_side_limit,
+    )?;
+    let arr: Vec<Value> = lines
+        .iter()
+        .map(|l| {
+            json!({
+                "text": l.text,
+                "score": l.score,
+                "x": l.left,
+                "y": l.top,
+                "w": l.right - l.left,
+                "h": l.bottom - l.top,
+            })
+        })
+        .collect();
+    Ok(json!({ "region": region, "lines": arr }))
 }
 
 fn compute_banner(st: &Status, cfg: &Config) -> (StatusKind, String, String) {
@@ -1657,6 +1966,13 @@ fn compute_banner(st: &Status, cfg: &Config) -> (StatusKind, String, String) {
             StatusKind::Info,
             "[信息] 模型未启动".into(),
             "请先点击「启动模型」加载本地翻译模型。".into(),
+        );
+    }
+    if st.pipeline == "starting" {
+        return (
+            StatusKind::Info,
+            "[信息] 正在启动翻译…".into(),
+            format!("正在探测本机 OCR 服务（{}），随后开始实时翻译。", cfg.ocr_url),
         );
     }
     if st.selecting {
@@ -1753,12 +2069,13 @@ fn status_card(
     p: Palette,
     m: theme::DensityMetrics,
     width: f32,
+    height: f32,
     title: &str,
     value: &str,
     value_color: Color32,
     sub: &str,
 ) {
-    ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::LEFT), |ui| {
+    ui.allocate_ui_with_layout(Vec2::new(width, height), Layout::top_down(Align::LEFT), |ui| {
         ui.set_width(width);
         egui::Frame::new()
             .fill(p.bg_surface)
@@ -1767,7 +2084,7 @@ fn status_card(
             .inner_margin(egui::Margin::same(m.card_pad))
             .show(ui, |ui| {
                 ui.set_width((width - m.card_pad as f32 * 2.0).max(80.0));
-                ui.set_min_height(64.0);
+                ui.set_min_height((height - m.card_pad as f32 * 2.0 - 2.0).max(0.0));
                 ui.add(egui::Label::new(RichText::new(title).size(m.caption_size).color(p.text_muted)).selectable(false));
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(RichText::new(value).size(m.h3_size).color(value_color)).selectable(true));
@@ -1836,25 +2153,49 @@ fn setting_row(
     control_w: f32,
     add: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal_top(|ui| {
-        let total = ui.available_width();
-        let left_w = (total - control_w - 14.0).max(120.0);
-        ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
-            ui.set_width(left_w);
+    let total = ui.available_width();
+    if total < control_w + 260.0 {
+        // 窄窗断点：标题说明在上、控件列在下（标签 → 数值/单位顺序不反转）
+        ui.vertical(|ui| {
             ui.add(egui::Label::new(RichText::new(label).size(m.body_size).color(p.text_primary)).selectable(false));
             if !desc.is_empty() {
                 ui.add(egui::Label::new(RichText::new(desc).size(m.caption_size).color(p.text_muted)).selectable(false));
             }
+            ui.add_space(4.0);
+            let w = control_w.min(ui.available_width().max(120.0));
+            ui.allocate_ui_with_layout(
+                Vec2::new(w, m.control_height),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(w);
+                    add(ui);
+                },
+            );
         });
-        ui.allocate_ui_with_layout(
-            Vec2::new(control_w, m.control_height),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_width(control_w);
-                add(ui);
-            },
-        );
-    });
+    } else {
+        ui.horizontal_top(|ui| {
+            let left_w = (total - control_w - 14.0).max(120.0);
+            ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_width(left_w);
+                ui.add(egui::Label::new(RichText::new(label).size(m.body_size).color(p.text_primary)).selectable(false));
+                if !desc.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(desc).size(m.caption_size).color(p.text_muted)).selectable(false));
+                }
+            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(control_w, m.control_height),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(control_w);
+                    add(ui);
+                },
+            );
+        });
+    }
+    // 行间 1px border_subtle 分隔线（横跨整行，左右与控件列/说明列对齐）
+    ui.add_space(8.0);
+    let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(total, 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(sep_rect, egui::CornerRadius::ZERO, p.border_subtle);
     ui.add_space(10.0);
 }
 
@@ -1868,7 +2209,7 @@ fn toggle_row(
     a11y: &str,
 ) -> bool {
     let mut changed = false;
-    setting_row(ui, p, m, label, desc, 56.0, |ui| {
+    setting_row(ui, p, m, label, desc, SETTING_CONTROL_W, |ui| {
         let r = widgets::toggle_switch_only(ui, p, m, value, a11y);
         if r.changed() {
             changed = true;
@@ -1951,21 +2292,39 @@ fn slider_control(
     r.changed()
 }
 
-fn text_input(
+fn text_input_resp(
     ui: &mut Ui,
     p: Palette,
     m: theme::DensityMetrics,
     value: &mut String,
     width: f32,
     hint: &str,
-) -> bool {
-    let resp = ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(width)
-            .font(FontId::proportional(m.body_size))
-            .text_color(p.text_primary)
-            .hint_text(RichText::new(hint).color(p.text_muted))
-            .margin(egui::Margin::symmetric(8, 6)),
-    );
-    resp.changed()
+) -> egui::Response {
+    // 自绘输入框外框：静息 1px border_control；聚焦 2px 品牌强调色 focus_ring（不使用黑色描边）
+    let id = ui.make_persistent_id(("screentrans_input", hint, width as i32));
+    let focused = ui.memory(|mem| mem.has_focus(id));
+    let stroke_color = if focused { p.accent_primary } else { p.border_control };
+    let stroke_w = if focused { 2.0 } else { 1.0 };
+    let resp = egui::Frame::new()
+        .fill(p.bg_control)
+        .stroke(egui::Stroke::new(stroke_w, stroke_color))
+        .corner_radius(egui::CornerRadius::ZERO)
+        .inner_margin(egui::Margin::same(1))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .id(id)
+                    .frame(false)
+                    .desired_width((width - 6.0).max(40.0))
+                    .font(FontId::proportional(m.body_size))
+                    .text_color(p.text_primary)
+                    .hint_text(RichText::new(hint).color(p.text_muted))
+                    .margin(egui::Margin::symmetric(8, 6)),
+            )
+        })
+        .inner;
+    if resp.has_focus() != focused {
+        ui.ctx().request_repaint();
+    }
+    resp
 }

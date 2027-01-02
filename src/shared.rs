@@ -102,6 +102,10 @@ pub struct Shared {
     pub model_pid: std::sync::atomic::AtomicU32,
     /// 最近一次“活动”时间（UNIX 毫秒）：模型就绪、翻译轮询、翻译请求都会刷新。
     pub activity_ms: std::sync::atomic::AtomicU64,
+    /// 译文记录版本号：每次增删/截断/清空都递增，UI 用它判断是否需要刷新（长度封顶后仍能刷新）。
+    pub history_rev: std::sync::atomic::AtomicU64,
+    /// 覆盖层窗口句柄（0 表示未创建/转储模式）；发送覆盖层消息后向它投递唤醒消息泵的 WM_APP 消息。
+    pub overlay_hwnd: std::sync::atomic::AtomicIsize,
 }
 
 impl Shared {
@@ -119,7 +123,14 @@ impl Shared {
             ui_tx: Mutex::new(None),
             model_pid: std::sync::atomic::AtomicU32::new(0),
             activity_ms: std::sync::atomic::AtomicU64::new(crate::winutil::now_ms()),
+            history_rev: std::sync::atomic::AtomicU64::new(0),
+            overlay_hwnd: std::sync::atomic::AtomicIsize::new(0),
         })
+    }
+
+    pub fn bump_history_rev(&self) {
+        self.history_rev
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn touch_activity(&self) {

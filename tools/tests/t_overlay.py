@@ -24,10 +24,15 @@ WM_CLOSE = 0x0010
 WM_APP = 0x8000
 SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0004, 0x0010
 
+import re
+_cargo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Cargo.toml")
+EXPECT_VERSION = re.search(r'^version\s*=\s*"([^"]+)"', open(_cargo, encoding="utf-8").read(), re.M).group(1)
+
 rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
 notify("notifications/initialized")
 st = call("app_get_status")[1]
 expect(st["model"]["phase"] == "stopped", "initial model stopped")
+expect(st["version"] == EXPECT_VERSION, f"status version matches Cargo.toml ({EXPECT_VERSION})")
 
 hwnd = user32.FindWindowW(None, "屏幕实译")
 expect(bool(hwnd), "main window found by Chinese title")
@@ -65,7 +70,7 @@ user32.PostMessageW(hwnd, WM_CLOSE, None, None)
 time.sleep(1.0)
 expect(user32.IsWindowVisible(hwnd) == 0, "WM_CLOSE with close_to_tray -> window hidden (not exited)")
 st = call("app_get_status")[1]
-expect(st is not None and st["version"] == "0.1.0", "app still alive and MCP responsive after close-to-tray")
+expect(st is not None and st["version"] == EXPECT_VERSION, "app still alive and MCP responsive after close-to-tray")
 
 tray = user32.FindWindowW("ScreenTransTray", None)
 expect(bool(tray), "tray window exists")

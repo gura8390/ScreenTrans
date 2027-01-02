@@ -32,6 +32,8 @@ pub enum ModelMsg {
     },
     /// 停止翻译后收缩 llama-server 的工作集（释放文件缓存页，不卸载模型）。
     Trim,
+    /// 监控线程检测到 llama-server 进程已经退出（崩溃/被外部结束）。
+    Crashed,
     Shutdown,
 }
 
@@ -49,14 +51,59 @@ enum WaitOutcome {
 
 pub fn spawn_model_worker(shared: Arc<Shared>) -> (Sender<ModelMsg>, std::thread::JoinHandle<()>) {
     let (tx, rx) = std::sync::mpsc::channel::<ModelMsg>();
+    let self_tx = tx.clone();
     let handle = std::thread::Builder::new()
         .name("model-worker".into())
-        .spawn(move || worker_loop(shared, rx))
+        .spawn(move || worker_loop(shared, rx, self_tx))
         .expect("spawn model worker");
     (tx, handle)
 }
 
-fn worker_loop(shared: Arc<Shared>, rx: Receiver<ModelMsg>) {
+/// 阻塞监控 llama-server 进程句柄：进程退出时向 worker 发送 `Crashed`。
+/// 使用独立线程阻塞在 `WaitForSingleObject`，空闲零 CPU；句柄用 DuplicateHandle 复制，避免与 Child 所有权竞争。
+fn spawn_crash_monitor(child: &Child, tx: Sender<ModelMsg>) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, INFINITE, WaitForSingleObject,
+        };
+        unsafe {
+            let src = child.as_raw_handle() as HANDLE;
+            let mut dup: HANDLE = std::ptr::null_mut();
+            let ok = DuplicateHandle(
+                GetCurrentProcess(),
+                src,
+                GetCurrentProcess(),
+                &mut dup,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            );
+            if ok == 0 || dup.is_null() {
+                return;
+            }
+            let dup_addr = dup as usize;
+            let _ = std::thread::Builder::new()
+                .name("model-monitor".into())
+                .spawn(move || {
+                    let handle = dup_addr as HANDLE;
+                    WaitForSingleObject(handle, INFINITE);
+                    CloseHandle(handle);
+                    let _ = tx.send(ModelMsg::Crashed);
+                });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (child, tx);
+    }
+}
+
+fn worker_loop(shared: Arc<Shared>, rx: Receiver<ModelMsg>, self_tx: Sender<ModelMsg>) {
     let mut running: Option<Running> = None;
     loop {
         let msg = match rx.recv() {
@@ -86,6 +133,7 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<ModelMsg>) {
                                     s.model_error.clear();
                                     s.model_port = r.port;
                                 });
+                                spawn_crash_monitor(&r.child, self_tx.clone());
                                 running = Some(r);
                             }
                             WaitOutcome::Stopped => {
@@ -139,6 +187,21 @@ fn worker_loop(shared: Arc<Shared>, rx: Receiver<ModelMsg>) {
                     crate::winutil::trim_process(r.child.id());
                 }
                 crate::winutil::trim_current_process();
+            }
+            ModelMsg::Crashed => {
+                if let Some(mut r) = running.take() {
+                    let _ = r.child.wait();
+                    shared.model_pid.store(0, std::sync::atomic::Ordering::SeqCst);
+                    let is_ready = shared.status.lock().unwrap().model_phase == "ready";
+                    if is_ready {
+                        shared.set_status(|s| {
+                            s.model_phase = "failed".into();
+                            s.model_error = "本地翻译进程意外退出（详情见 logs/llama-server.log）；请重新点击「启动模型」。".into();
+                            s.model_port = 0;
+                        });
+                    }
+                    crate::winutil::trim_current_process();
+                }
             }
             ModelMsg::Translate {
                 text,
@@ -213,6 +276,15 @@ fn start_server(cfg: &Config) -> Result<Running, String> {
     let log_path = crate::config::log_dir().join("llama-server.log");
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+    // 日志轮转：超过 8 MB 时把当前日志改名为 llama-server.log.1（只保留一份历史），再重新追加
+    const LOG_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > LOG_ROTATE_BYTES {
+            let old = log_path.with_file_name("llama-server.log.1");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&log_path, &old);
+        }
     }
     let log = OpenOptions::new()
         .create(true)
@@ -309,7 +381,7 @@ fn wait_ready(child: &mut Child, port: u16, rx: &Receiver<ModelMsg>) -> WaitOutc
                 ModelMsg::Trim => {
                     crate::winutil::trim_process(child.id());
                 }
-                ModelMsg::Start { .. } => {}
+                ModelMsg::Start { .. } | ModelMsg::Crashed => {}
             }
         }
         std::thread::sleep(Duration::from_millis(120));
@@ -396,5 +468,39 @@ pub fn tail_chars(s: &str, n: usize) -> String {
         s.to_string()
     } else {
         chars[chars.len() - n..].iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_output_trims_markers_quotes_and_space() {
+        assert_eq!(clean_output("  今天天气真好。<|im_end|>\n"), "今天天气真好。");
+        assert_eq!(clean_output("\"你好。\""), "你好。");
+        assert_eq!(clean_output("“你好。”"), "你好。");
+        assert_eq!(clean_output("你好<|im_start|>user"), "你好");
+        assert_eq!(clean_output("   "), "");
+        assert_eq!(clean_output("a<|im_start|>b<|im_end|>c"), "a");
+    }
+
+    #[test]
+    fn build_prompt_includes_context_only_when_present() {
+        let p = build_prompt("こんにちは", "");
+        assert!(p.starts_with("<|im_start|>system\n"));
+        assert!(p.contains("Japanese: こんにちは<|im_end|>"));
+        assert!(!p.contains("Context:"));
+        assert!(p.ends_with("<|im_start|>assistant\n"));
+        let p2 = build_prompt("こんにちは", "前の文");
+        assert!(p2.contains("Context: 前の文\nJapanese: こんにちは"));
+    }
+
+    #[test]
+    fn tail_chars_counts_chars_not_bytes() {
+        let s = "今日はいい天気だね。";
+        assert_eq!(tail_chars(s, 4), "気だね。");
+        assert_eq!(tail_chars("abc", 10), "abc");
+        assert_eq!(tail_chars("日本語テスト", 0), "");
     }
 }

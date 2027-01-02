@@ -74,6 +74,11 @@ impl LayerDib {
         unsafe { std::slice::from_raw_parts(self.bits, self.len) }
     }
 
+    /// 清空整幅位图（复用同一 DIB 重绘前调用，避免反复创建/销毁位图）。
+    pub fn clear_all(&mut self) {
+        self.bytes_mut().fill(0);
+    }
+
     fn clamp_rect(&self, x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
         let x0 = x.max(0).min(self.w);
         let y0 = y.max(0).min(self.h);

@@ -1,4 +1,8 @@
 //! 全屏选区遮罩：鼠标拖拽选择翻译区域，Esc / 右键取消。
+//!
+//! 生命周期：`start_selection` 启动一个线程 → 创建全屏分层窗口 → 消息循环 →
+//! 选择完成 / 取消 / 失焦 / WM_CLOSE 时 `finish()` 销毁窗口（WM_DESTROY 中
+//! `PostQuitMessage(0)`）→ `GetMessageW` 返回 0 → 线程退出并回收状态对象。
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -16,28 +20,43 @@ use crate::winutil::{hinstance, to_wide};
 const ACCENT: [u8; 4] = [0xEB, 0x6F, 0x1F, 255]; // BGRA #1F6FEB
 const PANEL_BG: [u8; 4] = [0x1B, 0x14, 0x0F, 255]; // BGRA #0F141B
 const PANEL_FG: [u8; 3] = [0xF2, 0xF5, 0xFA];
+const WA_INACTIVE: u32 = 0;
 
-pub fn start_selection(shared: Arc<Shared>) {
+/// 启动一次全屏选区。条件不满足时返回中文原因（不静默忽略）。
+pub fn start_selection(shared: Arc<Shared>) -> Result<(), String> {
     {
         let mut s = shared.status.lock().unwrap();
-        if s.selecting || s.model_phase != "ready" || s.pipeline == "running" {
-            return;
+        if s.selecting {
+            return Err("正在选择区域，请先在遮罩上完成或取消当前选择。".into());
+        }
+        if s.pipeline == "running" || s.pipeline == "starting" {
+            return Err("翻译正在进行中，请先点击「停止翻译」再重新选择区域。".into());
+        }
+        if s.model_phase != "ready" {
+            return Err("模型未就绪：请先点击「启动模型」后再选择区域。".into());
         }
         s.selecting = true;
     }
     shared.notify();
     let shared2 = shared.clone();
-    let _ = std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("selector".into())
         .spawn(move || {
-            if let Err(e) = run_selector(shared.clone()) {
-                shared.set_status(|s| {
+            if let Err(e) = run_selector(shared2.clone()) {
+                shared2.set_status(|s| {
                     s.selecting = false;
                     s.pipeline_error = format!("无法打开选区遮罩：{e}");
                 });
             }
+        })
+    {
+        shared.set_status(|s| {
+            s.selecting = false;
+            s.pipeline_error = format!("无法启动选区线程：{e}");
         });
-    let _ = shared2;
+        return Err(format!("无法启动选区线程：{e}"));
+    }
+    Ok(())
 }
 
 struct SelectorState {
@@ -118,7 +137,9 @@ impl SelectorState {
         }
         self.finished = true;
         unsafe {
-            ReleaseCapture();
+            if GetCapture() == self.hwnd {
+                ReleaseCapture();
+            }
         }
         match result {
             Some(r) => self.shared.set_status(|s| {
@@ -128,6 +149,7 @@ impl SelectorState {
             }),
             None => self.shared.set_status(|s| s.selecting = false),
         }
+        // 销毁窗口；WM_DESTROY 里 PostQuitMessage(0)，让线程的消息循环结束
         unsafe {
             DestroyWindow(self.hwnd);
         }
@@ -144,6 +166,10 @@ extern "system" fn selector_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             }
             return 0;
         }
+        if msg == WM_DESTROY {
+            PostQuitMessage(0);
+            return 0;
+        }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SelectorState;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -151,16 +177,18 @@ extern "system" fn selector_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         let st = &mut *ptr;
         match msg {
             WM_LBUTTONDOWN => {
-                let x = (lparam & 0xFFFF) as u16 as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-                st.start = Some((x, y));
-                st.cur = (x, y);
-                SetCapture(hwnd);
-                st.render(true);
+                if !st.finished {
+                    let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    st.start = Some((x, y));
+                    st.cur = (x, y);
+                    SetCapture(hwnd);
+                    st.render(true);
+                }
                 0
             }
             WM_MOUSEMOVE => {
-                if st.start.is_some() {
+                if st.start.is_some() && !st.finished {
                     let x = (lparam & 0xFFFF) as u16 as i16 as i32;
                     let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
                     let x = x.clamp(0, st.vw);
@@ -171,24 +199,26 @@ extern "system" fn selector_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 0
             }
             WM_LBUTTONUP => {
-                if let Some(s) = st.start.take() {
-                    let x = (lparam & 0xFFFF) as u16 as i16 as i32;
-                    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-                    let x = x.clamp(0, st.vw);
-                    let y = y.clamp(0, st.vh);
-                    st.cur = (x, y);
-                    let (rx, ry, rw, rh) = norm_rect(s, (x, y));
-                    if rw >= 8 && rh >= 8 {
-                        let region = Region {
-                            x: st.vx + rx,
-                            y: st.vy + ry,
-                            w: rw as u32,
-                            h: rh as u32,
-                        };
-                        st.finish(Some(region));
-                    } else {
-                        st.start = None;
-                        st.render(true);
+                if !st.finished {
+                    if let Some(s) = st.start.take() {
+                        let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+                        let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                        let x = x.clamp(0, st.vw);
+                        let y = y.clamp(0, st.vh);
+                        st.cur = (x, y);
+                        let (rx, ry, rw, rh) = norm_rect(s, (x, y));
+                        if rw >= 8 && rh >= 8 {
+                            let region = Region {
+                                x: st.vx + rx,
+                                y: st.vy + ry,
+                                w: rw as u32,
+                                h: rh as u32,
+                            };
+                            st.finish(Some(region));
+                        } else {
+                            st.start = None;
+                            st.render(true);
+                        }
                     }
                 }
                 0
@@ -201,6 +231,24 @@ extern "system" fn selector_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 if wparam as u32 == VK_ESCAPE as u32 {
                     st.finish(None);
                 }
+                0
+            }
+            // 切窗（Alt+Tab 等）导致遮罩失去激活：取消本次选择，避免 selecting 卡死
+            WM_ACTIVATE => {
+                if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                    st.finish(None);
+                }
+                0
+            }
+            // 鼠标捕获被抢走（外部关闭/弹层/切换）：取消本次选择
+            WM_CAPTURECHANGED => {
+                if !st.finished && st.start.is_some() {
+                    st.finish(None);
+                }
+                0
+            }
+            WM_CLOSE => {
+                st.finish(None);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -280,8 +328,12 @@ fn run_selector(shared: Arc<Shared>) -> Result<(), String> {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        // 回收状态（窗口已销毁）
-        let _ = Box::from_raw(state_ptr);
+        // 回收状态（窗口已销毁；DIB 随 State 释放）
+        let state = Box::from_raw(state_ptr);
+        // 兜底：若因外部原因消息循环退出而尚未清理 selecting，这里复位
+        if !state.finished {
+            state.shared.set_status(|s| s.selecting = false);
+        }
         Ok(())
     }
 }

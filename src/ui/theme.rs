@@ -329,8 +329,8 @@ pub fn resolve_palette(theme: ThemeMode, accent: AccentPreset) -> Palette {
             dark: true,
             bg_canvas: Color32::from_rgb(0x0F, 0x14, 0x1B),
             bg_surface: Color32::from_rgb(0x17, 0x1D, 0x26),
-            bg_surface_nested: Color32::from_rgb(0x12, 0x18, 0x20),
-            overlay_scrim: Color32::from_rgba_premultiplied(0, 0, 0, 128),
+            bg_surface_nested: Color32::from_rgb(0x1C, 0x24, 0x30),
+            overlay_scrim: Color32::from_rgba_premultiplied(0, 0, 0, 115),
             bg_control: Color32::from_rgb(0x1D, 0x25, 0x31),
             bg_control_alt: Color32::from_rgb(0x13, 0x19, 0x22),
             bg_hover: Color32::from_rgb(0x24, 0x2E, 0x3C),
@@ -371,7 +371,7 @@ pub fn resolve_palette(theme: ThemeMode, accent: AccentPreset) -> Palette {
             bg_canvas: Color32::from_rgb(0xEE, 0xF1, 0xF6),
             bg_surface: Color32::WHITE,
             bg_surface_nested: Color32::from_rgb(0xF7, 0xF9, 0xFC),
-            overlay_scrim: Color32::from_rgba_premultiplied(0, 0, 0, 96),
+            overlay_scrim: Color32::from_rgba_premultiplied(0, 0, 0, 115),
             bg_control: Color32::WHITE,
             bg_control_alt: Color32::from_rgb(0xF2, 0xF5, 0xF9),
             bg_hover: Color32::from_rgb(0xE9, 0xEE, 0xF5),
@@ -392,7 +392,7 @@ pub fn resolve_palette(theme: ThemeMode, accent: AccentPreset) -> Palette {
             accent_subtle: ac_sub,
             status_success: Color32::from_rgb(0x10, 0x7C, 0x10),
             status_success_bg: Color32::from_rgb(0xEA, 0xF6, 0xEC),
-            status_success_border: Color32::from_rgb(0xB7, 0xDF, 0xBF),
+            status_success_border: Color32::from_rgb(0xBF, 0xE0, 0xC4),
             status_warning: Color32::from_rgb(0x9D, 0x5D, 0x00),
             status_warning_bg: Color32::from_rgb(0xFF, 0xF4, 0xCE),
             status_warning_border: Color32::from_rgb(0xEE, 0xD2, 0x7B),
@@ -418,7 +418,7 @@ pub fn setup_fonts(ctx: &egui::Context, choice: FontChoice) {
 
     let kai = || {
         Arc::new(egui::FontData::from_static(include_bytes!(
-            "../../assets/fonts/FZGWKaiS.ttf"
+            "../../assets/fonts/字体.ttf"
         )))
     };
     let (primary_name, primary_data) = match choice {
@@ -439,7 +439,20 @@ pub fn setup_fonts(ctx: &egui::Context, choice: FontChoice) {
         .families
         .entry(egui::FontFamily::Monospace)
         .or_default()
-        .push(primary_name);
+        .push(primary_name.clone());
+    // 日文字体回退链：主界面「原文（日文）」列与日文界面元素缺字时回退到系统日文字体（优先 Yu Gothic，其次 MS Gothic）。
+    for candidate in [r"C:\Windows\Fonts\YuGothM.ttc", r"C:\Windows\Fonts\msgothic.ttc"] {
+        if let Ok(bytes) = std::fs::read(candidate) {
+            fonts.font_data.insert(
+                "jp_fallback".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push("jp_fallback".to_owned());
+            }
+            break;
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
